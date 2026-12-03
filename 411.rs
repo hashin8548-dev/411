@@ -13,12 +13,13 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 const STATE_MAGIC: &[u8; 8] = b"411MIND\0";
 const STATE_VERSION: u32 = 2;
 const EVENT_MAGIC: &[u8; 4] = b"411E";
+const MAX_EVENT_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_DECODE_ITEMS: usize = 10_000_000;
 const CONCEPT_SIMILARITY_THRESHOLD: f32 = 0.78;
 const ASSOCIATION_WINDOW: usize = 4;
@@ -105,6 +106,24 @@ pub mod types {
         pub concepts_activated: usize,
     }
 
+    /// One immutable observation recovered from the hippocampal event journal.
+    /// Sequence is the durable append order; observation.tick is host-supplied time.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct EpisodicRecord {
+        pub sequence: u64,
+        pub observation: Observation,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct EpisodicMemoryStats {
+        pub event_count: u64,
+        pub byte_len: u64,
+        pub first_tick: Option<u64>,
+        pub last_tick: Option<u64>,
+        /// Bytes removed from a structurally incomplete trailing frame during this open.
+        pub recovered_tail_bytes: u64,
+    }
+
     #[derive(Clone, Debug, PartialEq)]
     pub struct MindStats {
         pub ticks: u64,
@@ -112,6 +131,9 @@ pub mod types {
         pub associations: usize,
         pub known_words: usize,
         pub experiences_recorded: u64,
+        pub journal_events: u64,
+        pub journal_bytes: u64,
+        pub journal_recovered_tail_bytes: u64,
         pub prediction_error: Option<f32>,
         pub adaptive_learning_rate: f64,
         pub structural_growth_events: u64,
@@ -680,11 +702,28 @@ struct CognitiveState {
     last_prediction_error: Option<f32>,
 }
 
+#[derive(Clone, Debug)]
+struct JournalEntry {
+    sequence: u64,
+    offset: u64,
+    payload_len: u64,
+    frame_len: u64,
+    tick: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+struct JournalIndex {
+    entries: Vec<JournalEntry>,
+    byte_len: u64,
+    recovered_tail_bytes: u64,
+}
+
 pub struct Mind {
     directory: PathBuf,
     senses: BTreeMap<String, types::SenseDescriptor>,
     body: BTreeMap<String, types::ActionAffordance>,
     state: CognitiveState,
+    journal: JournalIndex,
     pending: Option<world_model::PendingExperience>,
 }
 
@@ -693,12 +732,16 @@ impl Mind {
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         let directory = path.as_ref().to_path_buf();
         create_anatomy(&directory)?;
-        let state = load_best_state(&directory)?.unwrap_or_else(|| {
+        let mut state = load_best_state(&directory)?.unwrap_or_else(|| {
             let mut state = CognitiveState::default();
             state.drives = memory::DriveSystem::new();
             state
         });
-        Ok(Self { directory, senses: BTreeMap::new(), body: BTreeMap::new(), state, pending: None })
+        let journal = scan_journal(&directory.join("hippocampus/episodes/experience.journal"))?;
+        // The append-only journal is the source of truth for recorded observations.
+        // Reconcile a snapshot that may have been interrupted after journal sync.
+        state.experiences = state.experiences.max(journal.entries.len() as u64);
+        Ok(Self { directory, senses: BTreeMap::new(), body: BTreeMap::new(), state, journal, pending: None })
     }
 
     pub fn register_sense(&mut self, descriptor: types::SenseDescriptor) {
@@ -743,7 +786,7 @@ impl Mind {
                     }
                 }
             }
-            journal_events.push(encode_observation(observation));
+            journal_events.push((observation.tick, encode_observation(observation)));
         }
         combined.normalize();
 
@@ -779,8 +822,13 @@ impl Mind {
             self.pending = None;
         }
 
-        self.state.experiences = self.state.experiences.saturating_add(journal_events.len() as u64);
-        for payload in journal_events { append_event(&self.directory, &payload)?; }
+        for (event_tick, payload) in journal_events {
+            let sequence = (self.journal.entries.len() as u64).saturating_add(1);
+            let entry = append_event(&self.directory, &payload, event_tick, sequence)?;
+            self.journal.byte_len = entry.offset.saturating_add(entry.frame_len);
+            self.journal.entries.push(entry);
+            self.state.experiences = self.state.experiences.saturating_add(1);
+        }
 
         let intents = self.rank_actions(focus, &combined);
         if let (Some(first), Some(state_concept)) = (intents.first(), focus) {
@@ -849,12 +897,43 @@ impl Mind {
             associations: self.state.concepts.edges.len(),
             known_words: self.state.language.lexicon.len(),
             experiences_recorded: self.state.experiences,
+            journal_events: self.journal.entries.len() as u64,
+            journal_bytes: self.journal.byte_len,
+            journal_recovered_tail_bytes: self.journal.recovered_tail_bytes,
             prediction_error: self.state.last_prediction_error,
             adaptive_learning_rate: self.state.meta.learning_rate(),
             structural_growth_events: self.state.structural.growth_events,
             neural_units: self.state.neural.hidden_units(),
             neural_parameters: self.state.neural.parameter_count(),
             neural_growth_events: self.state.neural.growth_events(),
+        }
+    }
+
+    /// Return the newest requested episodes in original append order.
+    /// A zero limit returns an empty result without opening the journal.
+    pub fn recall_recent(&self, limit: usize) -> io::Result<Vec<types::EpisodicRecord>> {
+        let count = limit.min(self.journal.entries.len());
+        if count == 0 { return Ok(Vec::new()); }
+        let start = self.journal.entries.len() - count;
+        let mut file = File::open(self.directory.join("hippocampus/episodes/experience.journal"))?;
+        let mut records = Vec::with_capacity(count);
+        for entry in &self.journal.entries[start..] {
+            records.push(types::EpisodicRecord {
+                sequence: entry.sequence,
+                observation: read_event_at(&mut file, entry)?,
+            });
+        }
+        Ok(records)
+    }
+
+    /// Summary of the validated journal index rebuilt when this mind was opened.
+    pub fn episodic_memory_stats(&self) -> types::EpisodicMemoryStats {
+        types::EpisodicMemoryStats {
+            event_count: self.journal.entries.len() as u64,
+            byte_len: self.journal.byte_len,
+            first_tick: self.journal.entries.first().map(|entry| entry.tick),
+            last_tick: self.journal.entries.last().map(|entry| entry.tick),
+            recovered_tail_bytes: self.journal.recovered_tail_bytes,
         }
     }
 
@@ -880,13 +959,122 @@ fn create_anatomy(root: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn append_event(root: &Path, payload: &[u8]) -> io::Result<()> {
+fn append_event(root: &Path, payload: &[u8], tick: u64, sequence: u64) -> io::Result<JournalEntry> {
+    if payload.len() as u64 > MAX_EVENT_BYTES {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "411 episode exceeds journal record limit"));
+    }
+    let mut frame = Vec::with_capacity(EVENT_MAGIC.len() + 16 + payload.len());
+    frame.extend_from_slice(EVENT_MAGIC);
+    frame.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+    frame.extend_from_slice(payload);
+    frame.extend_from_slice(&checksum(payload).to_le_bytes());
+
     let mut file = OpenOptions::new().create(true).append(true).open(root.join("hippocampus/episodes/experience.journal"))?;
-    file.write_all(EVENT_MAGIC)?;
-    file.write_all(&(payload.len() as u64).to_le_bytes())?;
-    file.write_all(payload)?;
-    file.write_all(&checksum(payload).to_le_bytes())?;
-    Ok(())
+    let offset = file.metadata()?.len();
+    file.write_all(&frame)?;
+    // A successful tick only counts this episode after its frame is durable.
+    file.sync_data()?;
+    Ok(JournalEntry {
+        sequence,
+        offset,
+        payload_len: payload.len() as u64,
+        frame_len: frame.len() as u64,
+        tick,
+    })
+}
+
+fn scan_journal(path: &Path) -> io::Result<JournalIndex> {
+    let mut file = match OpenOptions::new().read(true).write(true).open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(JournalIndex::default()),
+        Err(error) => return Err(error),
+    };
+    let file_len = file.metadata()?.len();
+    let mut offset = 0_u64;
+    let mut entries = Vec::new();
+    let mut recovered_tail_bytes = 0_u64;
+
+    while offset < file_len {
+        let remaining = file_len - offset;
+        file.seek(SeekFrom::Start(offset))?;
+
+        if remaining < EVENT_MAGIC.len() as u64 {
+            let mut suffix = vec![0_u8; remaining as usize];
+            file.read_exact(&mut suffix)?;
+            if EVENT_MAGIC.starts_with(&suffix) {
+                recovered_tail_bytes = remaining;
+                break;
+            }
+            return Err(invalid_data());
+        }
+
+        let mut magic = [0_u8; 4];
+        file.read_exact(&mut magic)?;
+        if &magic != EVENT_MAGIC { return Err(invalid_data()); }
+
+        // A valid magic followed by a short length is a torn trailing append.
+        if remaining < (EVENT_MAGIC.len() + 8) as u64 {
+            recovered_tail_bytes = remaining;
+            break;
+        }
+
+        let mut length_bytes = [0_u8; 8];
+        file.read_exact(&mut length_bytes)?;
+        let payload_len = u64::from_le_bytes(length_bytes);
+        if payload_len > MAX_EVENT_BYTES { return Err(invalid_data()); }
+
+        let frame_len = EVENT_MAGIC.len() as u64 + 8 + payload_len + 8;
+        if remaining < frame_len {
+            recovered_tail_bytes = remaining;
+            break;
+        }
+
+        let mut payload = vec![0_u8; payload_len as usize];
+        file.read_exact(&mut payload)?;
+        let mut checksum_bytes = [0_u8; 8];
+        file.read_exact(&mut checksum_bytes)?;
+        if checksum(&payload) != u64::from_le_bytes(checksum_bytes) {
+            // A complete frame with a bad checksum is corruption, not a torn write.
+            return Err(invalid_data());
+        }
+        let observation = decode_observation(&payload)?;
+        entries.push(JournalEntry {
+            sequence: (entries.len() as u64).saturating_add(1),
+            offset,
+            payload_len,
+            frame_len,
+            tick: observation.tick,
+        });
+        offset = offset.saturating_add(frame_len);
+    }
+
+    if recovered_tail_bytes > 0 {
+        file.set_len(offset)?;
+        file.sync_all()?;
+    }
+    Ok(JournalIndex { entries, byte_len: offset, recovered_tail_bytes })
+}
+
+fn read_event_at(file: &mut File, entry: &JournalEntry) -> io::Result<types::Observation> {
+    file.seek(SeekFrom::Start(entry.offset))?;
+    let mut magic = [0_u8; 4];
+    file.read_exact(&mut magic)?;
+    if &magic != EVENT_MAGIC { return Err(invalid_data()); }
+
+    let mut length_bytes = [0_u8; 8];
+    file.read_exact(&mut length_bytes)?;
+    let payload_len = u64::from_le_bytes(length_bytes);
+    if payload_len != entry.payload_len || payload_len > MAX_EVENT_BYTES { return Err(invalid_data()); }
+
+    let mut payload = vec![0_u8; payload_len as usize];
+    file.read_exact(&mut payload)?;
+    let mut checksum_bytes = [0_u8; 8];
+    file.read_exact(&mut checksum_bytes)?;
+    if checksum(&payload) != u64::from_le_bytes(checksum_bytes) { return Err(invalid_data()); }
+
+    let observation = decode_observation(&payload)?;
+    if observation.tick != entry.tick { return Err(invalid_data()); }
+    Ok(observation)
 }
 
 fn encode_observation(observation: &types::Observation) -> Vec<u8> {
@@ -904,6 +1092,31 @@ fn encode_observation(observation: &types::Observation) -> Vec<u8> {
         }
     }
     writer.bytes
+}
+
+fn decode_observation(payload: &[u8]) -> io::Result<types::Observation> {
+    let mut reader = BinReader::new(payload);
+    let tick = reader.u64()?;
+    let sense_id = reader.string()?;
+    let subject = reader.string()?;
+    let feature_count = reader.count()?;
+    let mut features = Vec::with_capacity(feature_count);
+    for _ in 0..feature_count {
+        let name = reader.string()?;
+        let value = match reader.u8()? {
+            0 => types::FeatureValue::Number(reader.f32()?),
+            1 => match reader.u8()? {
+                0 => types::FeatureValue::Flag(false),
+                1 => types::FeatureValue::Flag(true),
+                _ => return Err(invalid_data()),
+            },
+            2 => types::FeatureValue::Text(reader.string()?),
+            _ => return Err(invalid_data()),
+        };
+        features.push(types::Feature { name, value });
+    }
+    if !reader.finished() { return Err(invalid_data()); }
+    Ok(types::Observation { tick, sense_id, subject, features })
 }
 
 #[derive(Default)]
@@ -1214,6 +1427,94 @@ mod tests {
             mind.tick(&[types::Observation::new(2, "vision").text("visual-label", "oak tree")], 0.016).unwrap();
             assert_eq!(mind.stats().known_words, 2);
         }
+        let _ = fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn journal_recall_returns_bounded_chronological_window() {
+        let path = temp_brain("journal-recall");
+        {
+            let mut mind = basic_mind(&path);
+            for tick in 1..=3 {
+                let observation = types::Observation::new(tick, "vision")
+                    .for_subject("oak")
+                    .number("distance", tick as f32);
+                mind.tick(&[observation], 0.016).unwrap();
+            }
+            assert_eq!(mind.stats().journal_events, 3);
+        }
+
+        let mind = basic_mind(&path);
+        let records = mind.recall_recent(2).unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].sequence, 2);
+        assert_eq!(records[1].sequence, 3);
+        assert_eq!(records[0].observation.tick, 2);
+        assert_eq!(records[1].observation.tick, 3);
+        assert_eq!(records[0].observation.subject, "oak");
+        assert_eq!(records[1].observation.features[0].value, types::FeatureValue::Number(3.0));
+
+        let stats = mind.episodic_memory_stats();
+        assert_eq!(stats.event_count, 3);
+        assert_eq!(stats.first_tick, Some(1));
+        assert_eq!(stats.last_tick, Some(3));
+        assert_eq!(mind.recall_recent(0).unwrap().len(), 0);
+        let _ = fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn journal_recovers_incomplete_trailing_frame_only() {
+        let path = temp_brain("journal-tail-recovery");
+        let valid_len;
+        {
+            let mut mind = basic_mind(&path);
+            mind.tick(&[types::Observation::new(7, "vision").text("label", "red bird")], 0.016).unwrap();
+            valid_len = fs::metadata(path.join("hippocampus/episodes/experience.journal")).unwrap().len();
+        }
+
+        let mut tail = EVENT_MAGIC.to_vec();
+        tail.extend_from_slice(&32_u64.to_le_bytes());
+        tail.extend_from_slice(&[0x11, 0x22, 0x33]);
+        let tail_len = tail.len() as u64;
+        let journal_path = path.join("hippocampus/episodes/experience.journal");
+        let mut file = OpenOptions::new().append(true).open(&journal_path).unwrap();
+        file.write_all(&tail).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+
+        let mind = basic_mind(&path);
+        let stats = mind.episodic_memory_stats();
+        assert_eq!(stats.event_count, 1);
+        assert_eq!(stats.recovered_tail_bytes, tail_len);
+        assert_eq!(stats.byte_len, valid_len);
+        assert_eq!(fs::metadata(&journal_path).unwrap().len(), valid_len);
+        assert_eq!(mind.recall_recent(8).unwrap()[0].observation.tick, 7);
+        let _ = fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn journal_checksum_corruption_is_reported_without_truncation() {
+        let path = temp_brain("journal-corruption");
+        {
+            let mut mind = basic_mind(&path);
+            mind.tick(&[types::Observation::new(1, "vision").text("label", "intact")], 0.016).unwrap();
+        }
+
+        let journal_path = path.join("hippocampus/episodes/experience.journal");
+        let original_len = fs::metadata(&journal_path).unwrap().len();
+        let mut file = OpenOptions::new().read(true).write(true).open(&journal_path).unwrap();
+        file.seek(SeekFrom::Start((EVENT_MAGIC.len() + 8) as u64)).unwrap();
+        let mut byte = [0_u8; 1];
+        file.read_exact(&mut byte).unwrap();
+        byte[0] ^= 0x01;
+        file.seek(SeekFrom::Start((EVENT_MAGIC.len() + 8) as u64)).unwrap();
+        file.write_all(&byte).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+
+        let error = Mind::open(&path).err().expect("corrupt journal must fail closed");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::metadata(&journal_path).unwrap().len(), original_len);
         let _ = fs::remove_dir_all(path);
     }
 
