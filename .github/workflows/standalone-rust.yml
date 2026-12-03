@@ -16,8 +16,8 @@ jobs:
         uses: actions/checkout@v4
       - name: Install stable Rust compiler
         run: rustup toolchain install stable --profile minimal
-      - name: Compile standalone executable
-        run: rustup run stable rustc --edition=2021 -O 411.rs -o /tmp/411
+      - name: Compile standalone library
+        run: rustup run stable rustc --edition=2021 --crate-type lib -O 411.rs -o /tmp/lib411.rlib
       - name: Compile and run embedded tests
         run: |
           rustup run stable rustc --edition=2021 --test 411.rs -o /tmp/411-tests
