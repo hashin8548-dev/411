@@ -1238,6 +1238,31 @@ mod tests {
     }
 
     #[test]
+    fn learned_neural_parameters_survive_restart() {
+        let path = temp_brain("neural-persistence");
+        let input_key;
+        let expected;
+        {
+            let mut mind = basic_mind(&path);
+            let mut input = substrate::SparseVector::default();
+            input_key = substrate::feature_key("learned-feature");
+            input.add(input_key, 0.8);
+            for _ in 0..160 {
+                let meta = mind.state.meta.clone();
+                mind.state.neural.train(&input, 0.65, &meta);
+            }
+            expected = mind.state.neural.predict(&input);
+            mind.save().unwrap();
+        }
+        let mind = basic_mind(&path);
+        let mut input = substrate::SparseVector::default();
+        input.add(input_key, 0.8);
+        assert!(mind.state.neural.samples >= 160);
+        assert!((mind.state.neural.predict(&input) - expected).abs() < 1.0e-6);
+        let _ = fs::remove_dir_all(path);
+    }
+
+    #[test]
     fn corrupted_snapshot_falls_back_to_previous_slot() {
         let path = temp_brain("recovery");
         {
