@@ -4,7 +4,7 @@
 //! 411 — standalone artificial mind for simulated entities.
 //!
 //! Build and test without Cargo:
-//!   rustc --edition=2021 -O 411.rs -o 411
+//!   rustc --edition=2021 --crate-type lib 411.rs -o lib411.rlib
 //!   rustc --edition=2021 --test 411.rs -o 411-tests && ./411-tests
 //!
 //! The host simulation supplies senses and a body-affordance catalogue. The
@@ -584,14 +584,14 @@ pub mod neural {
             (activations, output)
         }
 
-        pub fn predict(&self, input: &substrate::SparseVector) -> f32 {
+        pub(crate) fn predict(&self, input: &substrate::SparseVector) -> f32 {
             let dense = self.dense_input(input);
             self.forward_dense(&dense).1
         }
 
         /// One online back-propagation update. Persistent learning rules and
         /// the input representation can evolve without a fixed input ceiling.
-        pub fn train(&mut self, input: &substrate::SparseVector, target: f32, meta: &learning::MetaLearner) -> f32 {
+        pub(crate) fn train(&mut self, input: &substrate::SparseVector, target: f32, meta: &learning::MetaLearner) -> f32 {
             self.ensure_input(input);
             let dense = self.dense_input(input);
             let (activations, prediction) = self.forward_dense(&dense);
