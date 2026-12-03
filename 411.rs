@@ -17,7 +17,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 const STATE_MAGIC: &[u8; 8] = b"411MIND\0";
-const STATE_VERSION: u32 = 1;
+const STATE_VERSION: u32 = 2;
 const EVENT_MAGIC: &[u8; 4] = b"411E";
 const MAX_DECODE_ITEMS: usize = 10_000_000;
 const CONCEPT_SIMILARITY_THRESHOLD: f32 = 0.78;
@@ -1215,6 +1215,26 @@ mod tests {
             assert_eq!(mind.stats().known_words, 2);
         }
         let _ = fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn neural_substrate_learns_and_expands_its_input_space() {
+        let mut network = neural::AdaptiveNetwork::default();
+        let meta = learning::MetaLearner::default();
+        let mut input = substrate::SparseVector::default();
+        input.add(substrate::feature_key("body.position.x"), 0.75);
+        let initial_error = (0.7_f32 - network.predict(&input)).abs();
+        for _ in 0..160 {
+            network.train(&input, 0.7, &meta);
+        }
+        let learned_error = (0.7_f32 - network.predict(&input)).abs();
+        assert!(learned_error < initial_error, "network failed to reduce prediction error");
+
+        let dimensions = network.input_dimensions();
+        input.add(substrate::feature_key("body.velocity.x"), -0.25);
+        network.train(&input, 0.4, &meta);
+        assert_eq!(network.input_dimensions(), dimensions + 1);
+        assert!(network.parameter_count() > 0);
     }
 
     #[test]
