@@ -675,8 +675,12 @@ pub mod semantic {
     pub struct EntitySummary {
         pub id: EntityId,
         pub key: String,
-        pub first_seen_tick: u64,
-        pub last_seen_tick: u64,
+        /// Bounds of all mentions, including relation references.
+        pub first_mentioned_tick: u64,
+        pub last_mentioned_tick: u64,
+        /// Bounds of direct sensory observations; None for unresolved placeholders.
+        pub first_observed_tick: Option<u64>,
+        pub last_observed_tick: Option<u64>,
         pub observation_count: u64,
         pub reference_count: u64,
         pub first_evidence_sequence: u64,
@@ -771,7 +775,8 @@ pub mod semantic {
                 self.entities.insert(id, EntityNode {
                     summary: EntitySummary {
                         id, key: key.to_string(),
-                        first_seen_tick: tick, last_seen_tick: tick,
+                        first_mentioned_tick: tick, last_mentioned_tick: tick,
+                        first_observed_tick: None, last_observed_tick: None,
                         observation_count: 0, reference_count: 0,
                         first_evidence_sequence: sequence, last_evidence_sequence: sequence,
                         is_placeholder: true,
@@ -782,11 +787,13 @@ pub mod semantic {
 
             let node = self.entities.get_mut(&id)?;
             let summary = &mut node.summary;
-            summary.first_seen_tick = summary.first_seen_tick.min(tick);
-            summary.last_seen_tick = summary.last_seen_tick.max(tick);
+            summary.first_mentioned_tick = summary.first_mentioned_tick.min(tick);
+            summary.last_mentioned_tick = summary.last_mentioned_tick.max(tick);
             summary.first_evidence_sequence = summary.first_evidence_sequence.min(sequence);
             summary.last_evidence_sequence = summary.last_evidence_sequence.max(sequence);
             if observed {
+                summary.first_observed_tick = Some(summary.first_observed_tick.map(|value| value.min(tick)).unwrap_or(tick));
+                summary.last_observed_tick = Some(summary.last_observed_tick.map(|value| value.max(tick)).unwrap_or(tick));
                 summary.observation_count = summary.observation_count.saturating_add(1);
                 summary.is_placeholder = false;
             } else {
@@ -1832,8 +1839,10 @@ mod tests {
         let alice = mind.entity("agent:alice").unwrap();
         let oak = mind.entity("object:oak").unwrap();
         assert_eq!(alice.id.0, mind.entity("agent:alice").unwrap().id.0);
-        assert_eq!(oak.first_seen_tick, 10);
-        assert_eq!(oak.last_seen_tick, 11);
+        assert_eq!(oak.first_mentioned_tick, 10);
+        assert_eq!(oak.last_mentioned_tick, 12);
+        assert_eq!(oak.first_observed_tick, Some(11));
+        assert_eq!(oak.last_observed_tick, Some(11));
         let health = mind.attributes_of("agent:alice").into_iter()
             .filter(|fact| fact.name == "health").collect::<Vec<_>>();
         assert_eq!(health.len(), 2, "conflicting observations must remain separate facts");
