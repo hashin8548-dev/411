@@ -39,7 +39,7 @@ pub mod types {
     }
 
     #[derive(Clone, Debug, PartialEq)]
-    pub enum FeatureValue { Number(f32), Flag(bool), Text(String) }
+    pub enum FeatureValue { Number(f32), Flag(bool), Text(String), EntityRef(String) }
 
     #[derive(Clone, Debug, PartialEq)]
     pub struct Feature { pub name: String, pub value: FeatureValue }
@@ -65,6 +65,10 @@ pub mod types {
         }
         pub fn text(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
             self.features.push(Feature { name: name.into(), value: FeatureValue::Text(value.into()) }); self
+        }
+        /// Add a typed relation from this observation's subject to another entity.
+        pub fn entity_ref(mut self, predicate: impl Into<String>, target: impl Into<String>) -> Self {
+            self.features.push(Feature { name: predicate.into(), value: FeatureValue::EntityRef(target.into()) }); self
         }
     }
 
@@ -128,6 +132,9 @@ pub mod types {
     pub struct MindStats {
         pub ticks: u64,
         pub concepts: usize,
+        pub entities: usize,
+        pub attributes: usize,
+        pub relations: usize,
         pub associations: usize,
         pub known_words: usize,
         pub experiences_recorded: u64,
@@ -403,6 +410,10 @@ pub mod substrate {
                 types::FeatureValue::Text(text) => {
                     for word in tokenize(text) { vector.add(feature_key(&format!("text:{}", word)), 1.0); }
                 }
+                types::FeatureValue::EntityRef(target) => {
+                    vector.add(feature_key(&format!("relation:{}", feature.name)), 0.5);
+                    vector.add(feature_key(&format!("relation-target:{}", target)), 0.5);
+                }
             }
             vector.add(feature_key(&format!("feature:{}", feature.name)), 0.25);
         }
@@ -653,6 +664,221 @@ pub mod neural {
     }
 }
 
+pub mod semantic {
+    use super::*;
+
+    /// Stable internal identity for one entity in this mind's world model.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct EntityId(pub u64);
+
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct EntitySummary {
+        pub id: EntityId,
+        pub key: String,
+        pub first_seen_tick: u64,
+        pub last_seen_tick: u64,
+        pub observation_count: u64,
+        pub reference_count: u64,
+        pub first_evidence_sequence: u64,
+        pub last_evidence_sequence: u64,
+        pub is_placeholder: bool,
+    }
+
+    /// A typed, evidence-backed property. Distinct values remain separate facts.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct AttributeFact {
+        pub subject: EntityId,
+        pub subject_key: String,
+        pub name: String,
+        pub value: types::FeatureValue,
+        pub first_seen_tick: u64,
+        pub last_seen_tick: u64,
+        pub observations: u64,
+        pub first_evidence_sequence: u64,
+        pub last_evidence_sequence: u64,
+    }
+
+    /// A directed semantic edge: subject --predicate--> object.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct RelationFact {
+        pub subject: EntityId,
+        pub subject_key: String,
+        pub predicate: String,
+        pub object: EntityId,
+        pub object_key: String,
+        pub first_seen_tick: u64,
+        pub last_seen_tick: u64,
+        pub observations: u64,
+        pub first_evidence_sequence: u64,
+        pub last_evidence_sequence: u64,
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct SemanticMemoryStats {
+        pub entities: usize,
+        pub observed_entities: usize,
+        pub placeholders: usize,
+        pub attribute_facts: usize,
+        pub relation_facts: usize,
+        pub attribute_evidence: u64,
+        pub relation_evidence: u64,
+    }
+
+    #[derive(Clone, Debug)]
+    struct EntityNode {
+        summary: EntitySummary,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    enum ValueKey {
+        Number(u32),
+        Flag(bool),
+        Text(String),
+    }
+
+    impl ValueKey {
+        fn from_value(value: &types::FeatureValue) -> Option<Self> {
+            match value {
+                types::FeatureValue::Number(number) if number.is_finite() => Some(Self::Number(number.to_bits())),
+                types::FeatureValue::Number(_) => None,
+                types::FeatureValue::Flag(flag) => Some(Self::Flag(*flag)),
+                types::FeatureValue::Text(text) => Some(Self::Text(text.clone())),
+                types::FeatureValue::EntityRef(_) => None,
+            }
+        }
+    }
+
+    /// Rebuildable semantic indexes over immutable hippocampal observations.
+    /// The journal remains the durable source of truth.
+    #[derive(Clone, Debug, Default)]
+    pub(crate) struct SemanticMemory {
+        next_entity_id: u64,
+        entity_ids: BTreeMap<String, EntityId>,
+        entities: BTreeMap<EntityId, EntityNode>,
+        attributes: BTreeMap<(EntityId, String, ValueKey), AttributeFact>,
+        relations: BTreeMap<(EntityId, String, EntityId), RelationFact>,
+    }
+
+    impl SemanticMemory {
+        fn touch_entity(&mut self, key: &str, tick: u64, sequence: u64, observed: bool) -> Option<EntityId> {
+            if key.is_empty() { return None; }
+            let id = if let Some(id) = self.entity_ids.get(key) {
+                *id
+            } else {
+                self.next_entity_id = self.next_entity_id.saturating_add(1);
+                let id = EntityId(self.next_entity_id);
+                self.entity_ids.insert(key.to_string(), id);
+                self.entities.insert(id, EntityNode {
+                    summary: EntitySummary {
+                        id, key: key.to_string(),
+                        first_seen_tick: tick, last_seen_tick: tick,
+                        observation_count: 0, reference_count: 0,
+                        first_evidence_sequence: sequence, last_evidence_sequence: sequence,
+                        is_placeholder: true,
+                    },
+                });
+                id
+            };
+
+            let node = self.entities.get_mut(&id)?;
+            let summary = &mut node.summary;
+            summary.first_seen_tick = summary.first_seen_tick.min(tick);
+            summary.last_seen_tick = summary.last_seen_tick.max(tick);
+            summary.first_evidence_sequence = summary.first_evidence_sequence.min(sequence);
+            summary.last_evidence_sequence = summary.last_evidence_sequence.max(sequence);
+            if observed {
+                summary.observation_count = summary.observation_count.saturating_add(1);
+                summary.is_placeholder = false;
+            } else {
+                summary.reference_count = summary.reference_count.saturating_add(1);
+            }
+            Some(id)
+        }
+
+        pub(crate) fn observe(&mut self, observation: &types::Observation, sequence: u64) {
+            let Some(subject) = self.touch_entity(&observation.subject, observation.tick, sequence, true) else {
+                return;
+            };
+            let subject_key = observation.subject.clone();
+
+            for feature in &observation.features {
+                match &feature.value {
+                    types::FeatureValue::EntityRef(target_key) => {
+                        let Some(object) = self.touch_entity(target_key, observation.tick, sequence, false) else {
+                            continue;
+                        };
+                        let key = (subject, feature.name.clone(), object);
+                        let fact = self.relations.entry(key).or_insert_with(|| RelationFact {
+                            subject, subject_key: subject_key.clone(), predicate: feature.name.clone(),
+                            object, object_key: target_key.clone(),
+                            first_seen_tick: observation.tick, last_seen_tick: observation.tick,
+                            observations: 0, first_evidence_sequence: sequence, last_evidence_sequence: sequence,
+                        });
+                        fact.first_seen_tick = fact.first_seen_tick.min(observation.tick);
+                        fact.last_seen_tick = fact.last_seen_tick.max(observation.tick);
+                        fact.observations = fact.observations.saturating_add(1);
+                        fact.first_evidence_sequence = fact.first_evidence_sequence.min(sequence);
+                        fact.last_evidence_sequence = fact.last_evidence_sequence.max(sequence);
+                    }
+                    value => {
+                        let Some(value_key) = ValueKey::from_value(value) else { continue; };
+                        let key = (subject, feature.name.clone(), value_key);
+                        let fact = self.attributes.entry(key).or_insert_with(|| AttributeFact {
+                            subject, subject_key: subject_key.clone(), name: feature.name.clone(),
+                            value: value.clone(),
+                            first_seen_tick: observation.tick, last_seen_tick: observation.tick,
+                            observations: 0, first_evidence_sequence: sequence, last_evidence_sequence: sequence,
+                        });
+                        fact.first_seen_tick = fact.first_seen_tick.min(observation.tick);
+                        fact.last_seen_tick = fact.last_seen_tick.max(observation.tick);
+                        fact.observations = fact.observations.saturating_add(1);
+                        fact.first_evidence_sequence = fact.first_evidence_sequence.min(sequence);
+                        fact.last_evidence_sequence = fact.last_evidence_sequence.max(sequence);
+                    }
+                }
+            }
+        }
+
+        pub fn entity(&self, key: &str) -> Option<EntitySummary> {
+            let id = self.entity_ids.get(key)?;
+            self.entities.get(id).map(|node| node.summary.clone())
+        }
+
+        pub fn attributes_of(&self, key: &str) -> Vec<AttributeFact> {
+            let Some(id) = self.entity_ids.get(key) else { return Vec::new(); };
+            self.attributes.iter()
+                .filter_map(|((subject, _, _), fact)| if subject == id { Some(fact.clone()) } else { None })
+                .collect()
+        }
+
+        pub fn relations_from(&self, key: &str) -> Vec<RelationFact> {
+            let Some(id) = self.entity_ids.get(key) else { return Vec::new(); };
+            self.relations.iter()
+                .filter_map(|((subject, _, _), fact)| if subject == id { Some(fact.clone()) } else { None })
+                .collect()
+        }
+
+        pub fn relations_to(&self, key: &str) -> Vec<RelationFact> {
+            let Some(id) = self.entity_ids.get(key) else { return Vec::new(); };
+            self.relations.iter()
+                .filter_map(|((_, _, object), fact)| if object == id { Some(fact.clone()) } else { None })
+                .collect()
+        }
+
+        pub fn stats(&self) -> SemanticMemoryStats {
+            SemanticMemoryStats {
+                entities: self.entities.len(),
+                observed_entities: self.entities.values().filter(|node| !node.summary.is_placeholder).count(),
+                placeholders: self.entities.values().filter(|node| node.summary.is_placeholder).count(),
+                attribute_facts: self.attributes.len(),
+                relation_facts: self.relations.len(),
+                attribute_evidence: self.attributes.values().map(|fact| fact.observations).sum(),
+                relation_evidence: self.relations.values().map(|fact| fact.observations).sum(),
+            }
+        }
+    }
+}
+
 pub mod world_model {
     use super::*;
 
@@ -724,6 +950,7 @@ pub struct Mind {
     body: BTreeMap<String, types::ActionAffordance>,
     state: CognitiveState,
     journal: JournalIndex,
+    semantic: semantic::SemanticMemory,
     pending: Option<world_model::PendingExperience>,
 }
 
@@ -737,11 +964,11 @@ impl Mind {
             state.drives = memory::DriveSystem::new();
             state
         });
-        let journal = scan_journal(&directory.join("hippocampus/episodes/experience.journal"))?;
+        let (journal, semantic) = scan_journal(&directory.join("hippocampus/episodes/experience.journal"))?;
         // The append-only journal is the source of truth for recorded observations.
         // Reconcile a snapshot that may have been interrupted after journal sync.
         state.experiences = state.experiences.max(journal.entries.len() as u64);
-        Ok(Self { directory, senses: BTreeMap::new(), body: BTreeMap::new(), state, journal, pending: None })
+        Ok(Self { directory, senses: BTreeMap::new(), body: BTreeMap::new(), state, journal, semantic, pending: None })
     }
 
     pub fn register_sense(&mut self, descriptor: types::SenseDescriptor) {
@@ -786,7 +1013,7 @@ impl Mind {
                     }
                 }
             }
-            journal_events.push((observation.tick, encode_observation(observation)));
+            journal_events.push((observation.tick, observation.clone(), encode_observation(observation)));
         }
         combined.normalize();
 
@@ -822,11 +1049,12 @@ impl Mind {
             self.pending = None;
         }
 
-        for (event_tick, payload) in journal_events {
+        for (event_tick, observation, payload) in journal_events {
             let sequence = (self.journal.entries.len() as u64).saturating_add(1);
             let entry = append_event(&self.directory, &payload, event_tick, sequence)?;
             self.journal.byte_len = entry.offset.saturating_add(entry.frame_len);
             self.journal.entries.push(entry);
+            self.semantic.observe(&observation, sequence);
             self.state.experiences = self.state.experiences.saturating_add(1);
         }
 
@@ -894,6 +1122,9 @@ impl Mind {
         types::MindStats {
             ticks: self.state.tick,
             concepts: self.state.concepts.nodes.len(),
+            entities: self.semantic.stats().entities,
+            attributes: self.semantic.stats().attribute_facts,
+            relations: self.semantic.stats().relation_facts,
             associations: self.state.concepts.edges.len(),
             known_words: self.state.language.lexicon.len(),
             experiences_recorded: self.state.experiences,
@@ -924,6 +1155,40 @@ impl Mind {
             });
         }
         Ok(records)
+    }
+
+    /// Retrieve one exact durable event by its 1-based append sequence.
+    pub fn recall_event(&self, sequence: u64) -> io::Result<Option<types::EpisodicRecord>> {
+        let Some(index) = sequence.checked_sub(1).and_then(|value| usize::try_from(value).ok()) else {
+            return Ok(None);
+        };
+        let Some(entry) = self.journal.entries.get(index) else { return Ok(None); };
+        let mut file = File::open(self.directory.join("hippocampus/episodes/experience.journal"))?;
+        Ok(Some(types::EpisodicRecord {
+            sequence: entry.sequence,
+            observation: read_event_at(&mut file, entry)?,
+        }))
+    }
+
+    /// Semantic entity lookup reconstructed from the observation journal.
+    pub fn entity(&self, key: &str) -> Option<semantic::EntitySummary> {
+        self.semantic.entity(key)
+    }
+
+    pub fn attributes_of(&self, key: &str) -> Vec<semantic::AttributeFact> {
+        self.semantic.attributes_of(key)
+    }
+
+    pub fn relations_from(&self, key: &str) -> Vec<semantic::RelationFact> {
+        self.semantic.relations_from(key)
+    }
+
+    pub fn relations_to(&self, key: &str) -> Vec<semantic::RelationFact> {
+        self.semantic.relations_to(key)
+    }
+
+    pub fn semantic_memory_stats(&self) -> semantic::SemanticMemoryStats {
+        self.semantic.stats()
     }
 
     /// Summary of the validated journal index rebuilt when this mind was opened.
@@ -983,15 +1248,18 @@ fn append_event(root: &Path, payload: &[u8], tick: u64, sequence: u64) -> io::Re
     })
 }
 
-fn scan_journal(path: &Path) -> io::Result<JournalIndex> {
+fn scan_journal(path: &Path) -> io::Result<(JournalIndex, semantic::SemanticMemory)> {
     let mut file = match OpenOptions::new().read(true).write(true).open(path) {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(JournalIndex::default()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok((JournalIndex::default(), semantic::SemanticMemory::default()));
+        }
         Err(error) => return Err(error),
     };
     let file_len = file.metadata()?.len();
     let mut offset = 0_u64;
     let mut entries = Vec::new();
+    let mut semantic_memory = semantic::SemanticMemory::default();
     let mut recovered_tail_bytes = 0_u64;
 
     while offset < file_len {
@@ -1038,8 +1306,10 @@ fn scan_journal(path: &Path) -> io::Result<JournalIndex> {
             return Err(invalid_data());
         }
         let observation = decode_observation(&payload)?;
+        let sequence = (entries.len() as u64).saturating_add(1);
+        semantic_memory.observe(&observation, sequence);
         entries.push(JournalEntry {
-            sequence: (entries.len() as u64).saturating_add(1),
+            sequence,
             offset,
             payload_len,
             frame_len,
@@ -1052,7 +1322,7 @@ fn scan_journal(path: &Path) -> io::Result<JournalIndex> {
         file.set_len(offset)?;
         file.sync_all()?;
     }
-    Ok(JournalIndex { entries, byte_len: offset, recovered_tail_bytes })
+    Ok((JournalIndex { entries, byte_len: offset, recovered_tail_bytes }, semantic_memory))
 }
 
 fn read_event_at(file: &mut File, entry: &JournalEntry) -> io::Result<types::Observation> {
@@ -1089,6 +1359,7 @@ fn encode_observation(observation: &types::Observation) -> Vec<u8> {
             types::FeatureValue::Number(value) => { writer.u8(0); writer.f32(*value); }
             types::FeatureValue::Flag(value) => { writer.u8(1); writer.u8(u8::from(*value)); }
             types::FeatureValue::Text(value) => { writer.u8(2); writer.string(value); }
+            types::FeatureValue::EntityRef(value) => { writer.u8(3); writer.string(value); }
         }
     }
     writer.bytes
@@ -1111,6 +1382,7 @@ fn decode_observation(payload: &[u8]) -> io::Result<types::Observation> {
                 _ => return Err(invalid_data()),
             },
             2 => types::FeatureValue::Text(reader.string()?),
+            3 => types::FeatureValue::EntityRef(reader.string()?),
             _ => return Err(invalid_data()),
         };
         features.push(types::Feature { name, value });
@@ -1515,6 +1787,89 @@ mod tests {
         let error = Mind::open(&path).err().expect("corrupt journal must fail closed");
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert_eq!(fs::metadata(&journal_path).unwrap().len(), original_len);
+        let _ = fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn semantic_entities_attributes_and_relations_rebuild_from_journal() {
+        let path = temp_brain("semantic-rebuild");
+        {
+            let mut mind = basic_mind(&path);
+            mind.tick(&[
+                types::Observation::new(10, "vision")
+                    .for_subject("agent:alice")
+                    .text("kind", "person")
+                    .number("health", 10.0)
+                    .entity_ref("near", "object:oak"),
+            ], 0.016).unwrap();
+            mind.tick(&[
+                types::Observation::new(11, "vision")
+                    .for_subject("object:oak")
+                    .text("kind", "tree"),
+            ], 0.016).unwrap();
+            mind.tick(&[
+                types::Observation::new(12, "vision")
+                    .for_subject("agent:alice")
+                    .number("health", 7.0)
+                    .entity_ref("near", "object:oak"),
+            ], 0.016).unwrap();
+
+            let alice = mind.entity("agent:alice").unwrap();
+            assert_eq!(alice.observation_count, 2);
+            assert!(!alice.is_placeholder);
+            let oak = mind.entity("object:oak").unwrap();
+            assert_eq!(oak.observation_count, 1);
+            assert!(!oak.is_placeholder);
+            assert_eq!(mind.relations_from("agent:alice").len(), 1);
+            assert_eq!(mind.relations_from("agent:alice")[0].observations, 2);
+            assert_eq!(mind.relations_from("agent:alice")[0].first_evidence_sequence, 1);
+            assert_eq!(mind.relations_from("agent:alice")[0].last_evidence_sequence, 3);
+            assert_eq!(mind.attributes_of("agent:alice").len(), 3);
+            assert_eq!(mind.semantic_memory_stats().entities, 2);
+        }
+
+        let mind = basic_mind(&path);
+        let alice = mind.entity("agent:alice").unwrap();
+        let oak = mind.entity("object:oak").unwrap();
+        assert_eq!(alice.id.0, mind.entity("agent:alice").unwrap().id.0);
+        assert_eq!(oak.first_seen_tick, 10);
+        assert_eq!(oak.last_seen_tick, 11);
+        let health = mind.attributes_of("agent:alice").into_iter()
+            .filter(|fact| fact.name == "health").collect::<Vec<_>>();
+        assert_eq!(health.len(), 2, "conflicting observations must remain separate facts");
+        assert!(health.iter().any(|fact| fact.value == types::FeatureValue::Number(10.0)));
+        assert!(health.iter().any(|fact| fact.value == types::FeatureValue::Number(7.0)));
+        assert_eq!(mind.relations_to("object:oak")[0].subject_key, "agent:alice");
+        assert_eq!(mind.recall_event(1).unwrap().unwrap().observation.features[2].value,
+            types::FeatureValue::EntityRef("object:oak".into()));
+        assert!(mind.recall_event(99).unwrap().is_none());
+        let _ = fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn semantic_unknown_targets_remain_placeholders_until_observed() {
+        let path = temp_brain("semantic-placeholder");
+        {
+            let mut mind = basic_mind(&path);
+            mind.tick(&[
+                types::Observation::new(4, "vision")
+                    .for_subject("agent:one")
+                    .entity_ref("looking_at", "unknown:target"),
+            ], 0.016).unwrap();
+            let target = mind.entity("unknown:target").unwrap();
+            assert!(target.is_placeholder);
+            assert_eq!(target.reference_count, 1);
+            mind.tick(&[
+                types::Observation::new(5, "vision").for_subject("unknown:target").flag("visible", true),
+            ], 0.016).unwrap();
+            let target = mind.entity("unknown:target").unwrap();
+            assert!(!target.is_placeholder);
+            assert_eq!(target.observation_count, 1);
+            assert_eq!(target.reference_count, 1);
+        }
+        let mind = basic_mind(&path);
+        assert!(!mind.entity("unknown:target").unwrap().is_placeholder);
+        assert_eq!(mind.semantic_memory_stats().placeholders, 0);
         let _ = fs::remove_dir_all(path);
     }
 
