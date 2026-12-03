@@ -1,0 +1,1021 @@
+#![forbid(unsafe_code)]
+#![allow(clippy::needless_return)]
+
+//! 411 — standalone artificial mind for simulated entities.
+//!
+//! Build and test without Cargo:
+//!   rustc --edition=2021 -O 411.rs -o 411
+//!   rustc --edition=2021 --test 411.rs -o 411-tests && ./411-tests
+//!
+//! The host simulation supplies senses and a body-affordance catalogue. The
+//! mind observes, learns, predicts, and returns ranked body-action intentions.
+//! It does not execute actions or depend on an external model or crate.
+
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+
+const STATE_MAGIC: &[u8; 8] = b"411MIND\0";
+const STATE_VERSION: u32 = 1;
+const EVENT_MAGIC: &[u8; 4] = b"411E";
+const MAX_DECODE_ITEMS: usize = 10_000_000;
+const CONCEPT_SIMILARITY_THRESHOLD: f32 = 0.78;
+const ASSOCIATION_WINDOW: usize = 4;
+const DEFAULT_TOP_ACTIONS: usize = 4;
+
+pub mod types {
+    use super::*;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    pub enum Modality { Vision, Hearing, Touch, Proprioception, Interoception, Language, Social, Other }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct SenseDescriptor { pub id: String, pub modality: Modality }
+
+    impl SenseDescriptor {
+        pub fn new(id: impl Into<String>, modality: Modality) -> Self { Self { id: id.into(), modality } }
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    pub enum FeatureValue { Number(f32), Flag(bool), Text(String) }
+
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct Feature { pub name: String, pub value: FeatureValue }
+
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct Observation {
+        pub tick: u64,
+        pub sense_id: String,
+        pub subject: String,
+        pub features: Vec<Feature>,
+    }
+
+    impl Observation {
+        pub fn new(tick: u64, sense_id: impl Into<String>) -> Self {
+            Self { tick, sense_id: sense_id.into(), subject: String::new(), features: Vec::new() }
+        }
+        pub fn for_subject(mut self, subject: impl Into<String>) -> Self { self.subject = subject.into(); self }
+        pub fn number(mut self, name: impl Into<String>, value: f32) -> Self {
+            self.features.push(Feature { name: name.into(), value: FeatureValue::Number(value) }); self
+        }
+        pub fn flag(mut self, name: impl Into<String>, value: bool) -> Self {
+            self.features.push(Feature { name: name.into(), value: FeatureValue::Flag(value) }); self
+        }
+        pub fn text(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+            self.features.push(Feature { name: name.into(), value: FeatureValue::Text(value.into()) }); self
+        }
+    }
+
+    /// Describes an action the simulated body can perform. Positive drive
+    /// effects mean the action is expected to reduce the named drive.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct ActionAffordance {
+        pub id: String,
+        pub description: String,
+        pub tags: Vec<String>,
+        pub effort: f32,
+        pub risk: f32,
+        pub drive_effects: BTreeMap<String, f32>,
+    }
+
+    impl ActionAffordance {
+        pub fn new(id: impl Into<String>, description: impl Into<String>) -> Self {
+            Self { id: id.into(), description: description.into(), tags: Vec::new(),
+                effort: 0.0, risk: 0.0, drive_effects: BTreeMap::new() }
+        }
+        pub fn tagged(mut self, tag: impl Into<String>) -> Self { self.tags.push(tag.into()); self }
+        pub fn effort(mut self, value: f32) -> Self { self.effort = finite_nonnegative(value); self }
+        pub fn risk(mut self, value: f32) -> Self { self.risk = finite_nonnegative(value); self }
+        pub fn satisfies(mut self, drive: impl Into<String>, amount: f32) -> Self {
+            self.drive_effects.insert(drive.into(), finite_or_zero(amount)); self
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct ActionIntent { pub action_id: String, pub score: f32, pub predicted_novelty: f32, pub learned_value: f32 }
+
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct MindOutput {
+        /// Ranked strongest first. The host normally executes the first intent,
+        /// then returns the observed consequence on the next tick.
+        pub intents: Vec<ActionIntent>,
+        pub focus_concept: Option<u64>,
+        pub prediction_error: Option<f32>,
+        pub concepts_activated: usize,
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct MindStats {
+        pub ticks: u64,
+        pub concepts: usize,
+        pub associations: usize,
+        pub known_words: usize,
+        pub experiences_recorded: u64,
+        pub prediction_error: Option<f32>,
+        pub adaptive_learning_rate: f64,
+        pub structural_growth_events: u64,
+    }
+
+    pub(crate) fn finite_or_zero(value: f32) -> f32 { if value.is_finite() { value } else { 0.0 } }
+    pub(crate) fn finite_nonnegative(value: f32) -> f32 { finite_or_zero(value).max(0.0) }
+}
+
+pub mod learning {
+    /// Feedback-controlled plasticity. There is no configured upper learning
+    /// rate: repeated improvement keeps increasing log_rate. The update rule
+    /// itself saturates smoothly to prevent numerical overshoot.
+    #[derive(Clone, Debug)]
+    pub struct MetaLearner {
+        pub(crate) log_rate: f64,
+        pub(crate) error_average: Option<f64>,
+        pub(crate) improvements: u64,
+        pub(crate) regressions: u64,
+    }
+
+    impl Default for MetaLearner {
+        fn default() -> Self {
+            Self { log_rate: 0.05_f64.ln(), error_average: None, improvements: 0, regressions: 0 }
+        }
+    }
+
+    impl MetaLearner {
+        pub fn learning_rate(&self) -> f64 { self.log_rate.exp() }
+
+        /// Improve or contract plasticity based on observed prediction error.
+        pub fn observe_error(&mut self, error: f64) {
+            if !error.is_finite() || error < 0.0 { return; }
+            match self.error_average {
+                None => self.error_average = Some(error),
+                Some(previous) => {
+                    if error + 1.0e-9 < previous {
+                        self.log_rate += 0.035;
+                        self.improvements = self.improvements.saturating_add(1);
+                    } else if error > previous * 1.02 + 1.0e-9 {
+                        self.log_rate -= 0.12;
+                        self.regressions = self.regressions.saturating_add(1);
+                    } else {
+                        self.log_rate += 0.002;
+                    }
+                    self.error_average = Some(previous * 0.9 + error * 0.1);
+                }
+            }
+        }
+
+        /// Adaptive saturating update. The learning rate can grow beyond its
+        /// initial value; this transfer function keeps individual steps finite.
+        pub fn plastic_step(&self, error: f64) -> f64 {
+            if !error.is_finite() || error == 0.0 { return 0.0; }
+            let rate = self.learning_rate();
+            if !rate.is_finite() { return error.signum(); }
+            let product = error.abs() * rate;
+            if !product.is_finite() { return error.signum(); }
+            error * rate / (1.0 + product)
+        }
+
+        pub fn growth_pressure(&self, error: f64, threshold: f64) -> bool {
+            error.is_finite() && error > threshold && self.regressions > self.improvements / 2
+        }
+    }
+
+    #[derive(Clone, Debug, Default)]
+    pub struct StructuralPlasticity { pub growth_events: u64, pub last_growth_tick: u64 }
+
+    impl StructuralPlasticity {
+        pub fn record_growth(&mut self, tick: u64) {
+            self.growth_events = self.growth_events.saturating_add(1);
+            self.last_growth_tick = tick;
+        }
+    }
+}
+
+pub mod substrate {
+    use super::*;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum NodeKind { Percept, Word, Meta }
+
+    #[derive(Clone, Debug, Default)]
+    pub(crate) struct SparseVector { pub values: BTreeMap<u64, f32> }
+
+    impl SparseVector {
+        pub fn add(&mut self, key: u64, value: f32) {
+            if !value.is_finite() || value == 0.0 { return; }
+            let entry = self.values.entry(key).or_insert(0.0);
+            *entry += value;
+            if !entry.is_finite() { *entry = 0.0; }
+        }
+
+        pub fn normalize(&mut self) {
+            let norm = self.values.values().map(|v| (*v as f64) * (*v as f64)).sum::<f64>().sqrt();
+            if norm > 0.0 && norm.is_finite() {
+                for value in self.values.values_mut() { *value = (*value as f64 / norm) as f32; }
+            }
+        }
+
+        pub fn cosine(&self, other: &Self) -> f32 {
+            let (small, large) = if self.values.len() <= other.values.len() { (&self.values, &other.values) } else { (&other.values, &self.values) };
+            let dot = small.iter().filter_map(|(key, value)| large.get(key).map(|v| *value as f64 * *v as f64)).sum::<f64>();
+            let a = self.values.values().map(|v| (*v as f64).powi(2)).sum::<f64>().sqrt();
+            let b = other.values.values().map(|v| (*v as f64).powi(2)).sum::<f64>().sqrt();
+            if a == 0.0 || b == 0.0 { 0.0 } else { (dot / (a * b)) as f32 }
+        }
+
+        pub fn delta(after: &Self, before: &Self) -> Self {
+            let mut result = Self::default();
+            for (key, value) in &after.values { result.add(*key, *value); }
+            for (key, value) in &before.values { result.add(*key, -*value); }
+            result
+        }
+
+        pub fn mean_error(&self, other: &Self) -> f32 {
+            let mut keys = std::collections::BTreeSet::new();
+            keys.extend(self.values.keys().copied());
+            keys.extend(other.values.keys().copied());
+            if keys.is_empty() { return 0.0; }
+            let sum = keys.iter().map(|key| {
+                let a = self.values.get(key).copied().unwrap_or(0.0) as f64;
+                let b = other.values.get(key).copied().unwrap_or(0.0) as f64;
+                (a - b).powi(2)
+            }).sum::<f64>();
+            (sum / keys.len() as f64).sqrt() as f32
+        }
+
+        pub fn move_toward(&mut self, target: &Self, meta: &learning::MetaLearner) {
+            let mut keys = std::collections::BTreeSet::new();
+            keys.extend(self.values.keys().copied());
+            keys.extend(target.values.keys().copied());
+            for key in keys {
+                let current = self.values.get(&key).copied().unwrap_or(0.0) as f64;
+                let desired = target.values.get(&key).copied().unwrap_or(0.0) as f64;
+                let next = current + meta.plastic_step(desired - current);
+                if next.abs() < 1.0e-7 { self.values.remove(&key); }
+                else if next.is_finite() { self.values.insert(key, next as f32); }
+            }
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    pub(crate) struct Concept {
+        pub id: u64,
+        pub label: String,
+        pub kind: NodeKind,
+        pub prototype: SparseVector,
+        pub observations: u64,
+        pub activation: f32,
+        pub last_seen: u64,
+    }
+
+    #[derive(Clone, Debug, Default)]
+    pub(crate) struct ConceptNetwork {
+        pub next_id: u64,
+        pub nodes: BTreeMap<u64, Concept>,
+        pub edges: BTreeMap<(u64, u64), f32>,
+    }
+
+    impl ConceptNetwork {
+        pub fn observe(&mut self, vector: SparseVector, tick: u64, meta: &learning::MetaLearner) -> Option<u64> {
+            if vector.values.is_empty() { return None; }
+            let mut best: Option<(u64, f32)> = None;
+            for (id, node) in &self.nodes {
+                if node.kind != NodeKind::Percept { continue; }
+                let similarity = node.prototype.cosine(&vector);
+                if best.map(|(_, value)| similarity > value).unwrap_or(true) { best = Some((*id, similarity)); }
+            }
+            let id = match best {
+                Some((id, similarity)) if similarity >= CONCEPT_SIMILARITY_THRESHOLD => {
+                    if let Some(node) = self.nodes.get_mut(&id) {
+                        node.prototype.move_toward(&vector, meta);
+                        node.observations = node.observations.saturating_add(1);
+                        node.activation = 1.0;
+                        node.last_seen = tick;
+                    }
+                    id
+                }
+                _ => self.insert_node(format!("percept:{}", self.next_id), NodeKind::Percept, vector, tick),
+            };
+            Some(id)
+        }
+
+        pub fn exact_node(&mut self, label: String, kind: NodeKind, vector: SparseVector, tick: u64) -> u64 {
+            self.insert_node(label, kind, vector, tick)
+        }
+
+        fn insert_node(&mut self, label: String, kind: NodeKind, vector: SparseVector, tick: u64) -> u64 {
+            self.next_id = self.next_id.saturating_add(1);
+            let id = self.next_id;
+            self.nodes.insert(id, Concept { id, label, kind, prototype: vector, observations: 1, activation: 1.0, last_seen: tick });
+            id
+        }
+
+        pub fn associate(&mut self, a: u64, b: u64, amount: f32) {
+            if a == b || !self.nodes.contains_key(&a) || !self.nodes.contains_key(&b) { return; }
+            let key = if a < b { (a, b) } else { (b, a) };
+            let amount = amount.clamp(0.0, 1.0);
+            let strength = self.edges.entry(key).or_insert(0.0);
+            *strength = (*strength + amount * (1.0 - *strength)).clamp(0.0, 1.0);
+        }
+
+        pub fn spread(&self, seed: u64, depth: usize) -> BTreeMap<u64, f32> {
+            let mut activation = BTreeMap::new();
+            if !self.nodes.contains_key(&seed) { return activation; }
+            activation.insert(seed, 1.0_f32);
+            let mut frontier = vec![seed];
+            for _ in 0..depth {
+                let mut next = Vec::new();
+                for current in frontier {
+                    let current_value = activation.get(&current).copied().unwrap_or(0.0);
+                    for ((a, b), strength) in &self.edges {
+                        let neighbor = if *a == current { Some(*b) } else if *b == current { Some(*a) } else { None };
+                        if let Some(neighbor) = neighbor {
+                            let candidate = current_value * *strength * 0.85;
+                            let entry = activation.entry(neighbor).or_insert(0.0);
+                            if candidate > *entry + 1.0e-5 { *entry = candidate; next.push(neighbor); }
+                        }
+                    }
+                }
+                frontier = next;
+                if frontier.is_empty() { break; }
+            }
+            activation
+        }
+
+        pub fn decay(&mut self, factor: f32) {
+            for node in self.nodes.values_mut() { node.activation *= factor; }
+        }
+    }
+
+    pub(crate) fn feature_key(text: &str) -> u64 {
+        let mut hash = 0xcbf29ce484222325_u64;
+        for byte in text.as_bytes() { hash ^= *byte as u64; hash = hash.wrapping_mul(0x100000001b3); }
+        hash
+    }
+
+    pub(crate) fn word_vector(word: &str) -> SparseVector {
+        let mut vector = SparseVector::default();
+        let chars: Vec<char> = word.chars().collect();
+        if chars.is_empty() { return vector; }
+        vector.add(feature_key(&format!("word-bias:{word}")), 1.0);
+        for width in 2..=3 {
+            for window in chars.windows(width) {
+                let gram: String = window.iter().collect();
+                vector.add(feature_key(&format!("char:{gram}")), 1.0 / width as f32);
+            }
+        }
+        vector.normalize();
+        vector
+    }
+
+    pub(crate) fn observation_vector(observation: &types::Observation) -> SparseVector {
+        let mut vector = SparseVector::default();
+        vector.add(feature_key(&format!("sense:{}", observation.sense_id)), 0.25);
+        for feature in &observation.features {
+            match &feature.value {
+                types::FeatureValue::Number(value) => {
+                    if value.is_finite() { vector.add(feature_key(&format!("number:{}", feature.name)), *value); }
+                }
+                types::FeatureValue::Flag(value) => vector.add(feature_key(&format!("flag:{}", feature.name)), if *value { 1.0 } else { -1.0 }),
+                types::FeatureValue::Text(text) => {
+                    for word in tokenize(text) { vector.add(feature_key(&format!("text:{}", word)), 1.0); }
+                }
+            }
+            vector.add(feature_key(&format!("feature:{}", feature.name)), 0.25);
+        }
+        vector.normalize();
+        vector
+    }
+
+    pub(crate) fn tokenize(text: &str) -> Vec<String> {
+        let mut words = Vec::new();
+        let mut current = String::new();
+        for ch in text.chars() {
+            if ch.is_alphanumeric() || ch == '\'' || ch == '’' {
+                for lower in ch.to_lowercase() { current.push(lower); }
+            } else if !current.is_empty() { words.push(std::mem::take(&mut current)); }
+        }
+        if !current.is_empty() { words.push(current); }
+        words
+    }
+}
+
+pub mod memory {
+    use super::*;
+
+    #[derive(Clone, Debug, Default)]
+    pub(crate) struct LanguageMemory {
+        pub lexicon: BTreeMap<String, u64>,
+        pub frequencies: BTreeMap<String, u64>,
+    }
+
+    impl LanguageMemory {
+        pub fn observe(&mut self, text: &str, tick: u64, network: &mut substrate::ConceptNetwork) -> Vec<u64> {
+            let words = substrate::tokenize(text);
+            let mut ids = Vec::with_capacity(words.len());
+            for word in &words {
+                let id = if let Some(id) = self.lexicon.get(word) { *id }
+                else {
+                    let id = network.exact_node(format!("word:{word}"), substrate::NodeKind::Word, substrate::word_vector(word), tick);
+                    self.lexicon.insert(word.clone(), id);
+                    id
+                };
+                *self.frequencies.entry(word.clone()).or_insert(0) += 1;
+                ids.push(id);
+            }
+            for index in 0..ids.len() {
+                let end = (index + ASSOCIATION_WINDOW + 1).min(ids.len());
+                for other in index + 1..end { network.associate(ids[index], ids[other], 0.12 / (other - index) as f32); }
+            }
+            ids
+        }
+
+        pub fn related_words(&self, word: &str, network: &substrate::ConceptNetwork, limit: usize) -> Vec<(String, f32)> {
+            let Some(id) = self.lexicon.get(&word.to_lowercase()) else { return Vec::new(); };
+            let activations = network.spread(*id, 1);
+            let mut candidates: Vec<_> = self.lexicon.iter().filter_map(|(candidate, candidate_id)| {
+                if candidate_id == id { None } else { activations.get(candidate_id).map(|value| (candidate.clone(), *value)) }
+            }).collect();
+            candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            candidates.truncate(limit);
+            candidates
+        }
+    }
+
+    #[derive(Clone, Debug, Default)]
+    pub(crate) struct DriveSystem { pub values: BTreeMap<String, f32> }
+
+    impl DriveSystem {
+        pub fn new() -> Self {
+            let mut values = BTreeMap::new();
+            values.insert("hunger".into(), 0.2);
+            values.insert("thirst".into(), 0.2);
+            values.insert("fatigue".into(), 0.1);
+            values.insert("safety".into(), 0.15);
+            values.insert("curiosity".into(), 0.5);
+            values.insert("affiliation".into(), 0.3);
+            values.insert("pain".into(), 0.0);
+            Self { values }
+        }
+
+        pub fn update(&mut self, observations: &[types::Observation], delta_time: f32) {
+            let elapsed = if delta_time.is_finite() { delta_time.max(0.0) } else { 0.0 };
+            if let Some(fatigue) = self.values.get_mut("fatigue") { *fatigue = (*fatigue + elapsed * 0.0001).clamp(0.0, 1.0); }
+            for observation in observations {
+                for feature in &observation.features {
+                    if let Some(name) = feature.name.strip_prefix("drive.") {
+                        if let types::FeatureValue::Number(value) = &feature.value {
+                            if value.is_finite() { self.values.insert(name.to_string(), (*value).clamp(0.0, 1.0)); }
+                        }
+                    }
+                }
+            }
+        }
+
+        pub fn get(&self, name: &str) -> f32 { self.values.get(name).copied().unwrap_or(0.0).clamp(0.0, 1.0) }
+
+        pub fn reward_change(before: &BTreeMap<String, f32>, after: &Self) -> f32 {
+            let mut reward = 0.0;
+            for (name, old) in before { reward += *old - after.get(name); }
+            reward
+        }
+    }
+}
+
+pub mod world_model {
+    use super::*;
+
+    #[derive(Clone, Debug, Default)]
+    pub(crate) struct TransitionModel {
+        pub mean_delta: substrate::SparseVector,
+        pub samples: u64,
+        pub error_average: f32,
+    }
+
+    impl TransitionModel {
+        pub fn predict(&self) -> substrate::SparseVector { self.mean_delta.clone() }
+        pub fn learn(&mut self, actual_delta: &substrate::SparseVector, meta: &learning::MetaLearner) -> f32 {
+            let error = self.mean_delta.mean_error(actual_delta);
+            self.mean_delta.move_toward(actual_delta, meta);
+            self.samples = self.samples.saturating_add(1);
+            self.error_average = if self.samples == 1 { error } else { self.error_average * 0.9 + error * 0.1 };
+            error
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    pub(crate) struct PendingExperience {
+        pub action_id: String,
+        pub state_concept: u64,
+        pub before: substrate::SparseVector,
+        pub predicted_delta: substrate::SparseVector,
+        pub drives_before: BTreeMap<String, f32>,
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct CognitiveState {
+    generation: u64,
+    tick: u64,
+    experiences: u64,
+    concepts: substrate::ConceptNetwork,
+    language: memory::LanguageMemory,
+    drives: memory::DriveSystem,
+    meta: learning::MetaLearner,
+    structural: learning::StructuralPlasticity,
+    q_values: BTreeMap<(u64, String), f32>,
+    action_counts: BTreeMap<String, u64>,
+    transitions: BTreeMap<String, world_model::TransitionModel>,
+    last_prediction_error: Option<f32>,
+}
+
+pub struct Mind {
+    directory: PathBuf,
+    senses: BTreeMap<String, types::SenseDescriptor>,
+    body: BTreeMap<String, types::ActionAffordance>,
+    state: CognitiveState,
+    pending: Option<world_model::PendingExperience>,
+}
+
+impl Mind {
+    /// Open or initialize one entity's persistent brain.
+    pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
+        let directory = path.as_ref().to_path_buf();
+        create_anatomy(&directory)?;
+        let state = load_best_state(&directory)?.unwrap_or_else(|| {
+            let mut state = CognitiveState::default();
+            state.drives = memory::DriveSystem::new();
+            state
+        });
+        Ok(Self { directory, senses: BTreeMap::new(), body: BTreeMap::new(), state, pending: None })
+    }
+
+    pub fn register_sense(&mut self, descriptor: types::SenseDescriptor) {
+        self.senses.insert(descriptor.id.clone(), descriptor);
+    }
+
+    pub fn register_action(&mut self, affordance: types::ActionAffordance) {
+        self.body.insert(affordance.id.clone(), affordance);
+    }
+
+    pub fn replace_body(&mut self, affordances: impl IntoIterator<Item = types::ActionAffordance>) {
+        self.body.clear();
+        for affordance in affordances { self.register_action(affordance); }
+    }
+
+    /// Advance one simulation step. Observations are captured automatically.
+    /// The host normally executes the first ranked intent and supplies its
+    /// consequence in the next tick.
+    pub fn tick(&mut self, observations: &[types::Observation], delta_time: f32) -> io::Result<types::MindOutput> {
+        for observation in observations {
+            if !self.senses.contains_key(&observation.sense_id) {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("unregistered sense: {}", observation.sense_id)));
+            }
+        }
+
+        self.state.tick = self.state.tick.saturating_add(1);
+        self.state.drives.update(observations, delta_time);
+        self.state.concepts.decay(0.92);
+
+        let mut combined = substrate::SparseVector::default();
+        let mut activated = Vec::new();
+        let mut journal_events = Vec::new();
+        for observation in observations {
+            let vector = substrate::observation_vector(observation);
+            for (key, value) in &vector.values { combined.add(*key, *value); }
+            if let Some(id) = self.state.concepts.observe(vector, self.state.tick, &self.state.meta) { activated.push(id); }
+            for feature in &observation.features {
+                if let types::FeatureValue::Text(text) = &feature.value {
+                    let word_ids = self.state.language.observe(text, self.state.tick, &mut self.state.concepts);
+                    if let Some(percept_id) = activated.last().copied() {
+                        for word_id in word_ids { self.state.concepts.associate(percept_id, word_id, 0.08); }
+                    }
+                }
+            }
+            journal_events.push(encode_observation(observation));
+        }
+        combined.normalize();
+
+        let focus = activated.last().copied();
+        let mut prediction_error = None;
+        if let (Some(pending), Some(_focus)) = (self.pending.take(), focus) {
+            let actual_delta = substrate::SparseVector::delta(&combined, &pending.before);
+            let model = self.state.transitions.entry(pending.action_id.clone()).or_default();
+            let error = pending.predicted_delta.mean_error(&actual_delta);
+            model.learn(&actual_delta, &self.state.meta);
+            self.state.meta.observe_error(error as f64);
+            self.state.last_prediction_error = Some(error);
+            prediction_error = Some(error);
+
+            let reward = memory::DriveSystem::reward_change(&pending.drives_before, &self.state.drives);
+            let key = (pending.state_concept, pending.action_id.clone());
+            let current = self.state.q_values.get(&key).copied().unwrap_or(0.0) as f64;
+            let step = self.state.meta.plastic_step(reward as f64 - current);
+            self.state.q_values.insert(key, (current + step) as f32);
+
+            if self.state.meta.growth_pressure(error as f64, 0.65) {
+                self.state.structural.record_growth(self.state.tick);
+                let mut pressure = substrate::SparseVector::default();
+                pressure.add(substrate::feature_key(&format!("prediction-error:{}", pending.action_id)), error);
+                self.state.concepts.exact_node(
+                    format!("learning-pressure:{}", self.state.tick),
+                    substrate::NodeKind::Meta, pressure, self.state.tick,
+                );
+            }
+        } else {
+            self.pending = None;
+        }
+
+        self.state.experiences = self.state.experiences.saturating_add(journal_events.len() as u64);
+        for payload in journal_events { append_event(&self.directory, &payload)?; }
+
+        let intents = self.rank_actions(focus);
+        if let (Some(first), Some(state_concept)) = (intents.first(), focus) {
+            let model = self.state.transitions.get(&first.action_id).cloned().unwrap_or_default();
+            let drives_before = self.state.drives.values.clone();
+            self.pending = Some(world_model::PendingExperience {
+                action_id: first.action_id.clone(), state_concept, before: combined,
+                predicted_delta: model.predict(), drives_before,
+            });
+            *self.state.action_counts.entry(first.action_id.clone()).or_insert(0) += 1;
+        }
+        self.save()?;
+
+        let intents = intents.into_iter().take(DEFAULT_TOP_ACTIONS).collect();
+        Ok(types::MindOutput { intents, focus_concept: focus, prediction_error, concepts_activated: activated.len() })
+    }
+
+    /// Cancel the pending prediction if the host did not execute the first intent.
+    pub fn cancel_pending_action(&mut self) { self.pending = None; }
+
+    fn rank_actions(&self, focus: Option<u64>) -> Vec<types::ActionIntent> {
+        let mut intents = Vec::with_capacity(self.body.len());
+        for action in self.body.values() {
+            let state_id = focus.unwrap_or(0);
+            let learned = self.state.q_values.get(&(state_id, action.id.clone())).copied().unwrap_or(0.0);
+            let novelty = 1.0 / (1.0 + self.state.action_counts.get(&action.id).copied().unwrap_or(0) as f32);
+            let drive_value = action.drive_effects.iter().map(|(drive, effect)| self.state.drives.get(drive) * *effect).sum::<f32>();
+            let curiosity = self.state.drives.get("curiosity");
+            let score = learned + drive_value + curiosity * novelty - action.effort.max(0.0) * 0.05 - action.risk.max(0.0) * 0.2;
+            intents.push(types::ActionIntent { action_id: action.id.clone(), score, predicted_novelty: novelty, learned_value: learned });
+        }
+        intents.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.action_id.cmp(&b.action_id)));
+        intents
+    }
+
+    pub fn save(&mut self) -> io::Result<()> {
+        self.state.generation = self.state.generation.saturating_add(1);
+        let bytes = encode_state(&self.state);
+        let slot = if self.state.generation % 2 == 0 { "state-a.bin" } else { "state-b.bin" };
+        let target = self.directory.join("brainstem").join(slot);
+        let temp = target.with_extension("tmp");
+        {
+            let mut file = File::create(&temp)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+        }
+        if target.exists() { fs::remove_file(&target)?; }
+        fs::rename(&temp, &target)?;
+        Ok(())
+    }
+
+    pub fn stats(&self) -> types::MindStats {
+        types::MindStats {
+            ticks: self.state.tick,
+            concepts: self.state.concepts.nodes.len(),
+            associations: self.state.concepts.edges.len(),
+            known_words: self.state.language.lexicon.len(),
+            experiences_recorded: self.state.experiences,
+            prediction_error: self.state.last_prediction_error,
+            adaptive_learning_rate: self.state.meta.learning_rate(),
+            structural_growth_events: self.state.structural.growth_events,
+        }
+    }
+
+    pub fn related_words(&self, word: &str, limit: usize) -> Vec<(String, f32)> {
+        self.state.language.related_words(word, &self.state.concepts, limit)
+    }
+    pub fn directory(&self) -> &Path { &self.directory }
+}
+
+fn create_anatomy(root: &Path) -> io::Result<()> {
+    for region in [
+        "brainstem", "thalamus", "reticular-formation", "hypothalamus", "amygdala",
+        "hippocampus/episodes", "hippocampus/indexes", "cortex/prefrontal", "cortex/temporal",
+        "cortex/parietal", "cortex/occipital", "cortex/auditory", "basal-ganglia",
+        "cerebellum", "insula", "corpus-callosum", "default-mode", "archive",
+    ] { fs::create_dir_all(root.join(region))?; }
+    let manifest = root.join("manifest.bin");
+    if !manifest.exists() {
+        let mut file = File::create(manifest)?;
+        file.write_all(b"411-BRAIN\nversion=1\nformat=std-only\n")?;
+        file.sync_all()?;
+    }
+    Ok(())
+}
+
+fn append_event(root: &Path, payload: &[u8]) -> io::Result<()> {
+    let mut file = OpenOptions::new().create(true).append(true).open(root.join("hippocampus/episodes/experience.journal"))?;
+    file.write_all(EVENT_MAGIC)?;
+    file.write_all(&(payload.len() as u64).to_le_bytes())?;
+    file.write_all(payload)?;
+    file.write_all(&checksum(payload).to_le_bytes())?;
+    Ok(())
+}
+
+fn encode_observation(observation: &types::Observation) -> Vec<u8> {
+    let mut writer = BinWriter::default();
+    writer.u64(observation.tick);
+    writer.string(&observation.sense_id);
+    writer.string(&observation.subject);
+    writer.u32(observation.features.len() as u32);
+    for feature in &observation.features {
+        writer.string(&feature.name);
+        match &feature.value {
+            types::FeatureValue::Number(value) => { writer.u8(0); writer.f32(*value); }
+            types::FeatureValue::Flag(value) => { writer.u8(1); writer.u8(u8::from(*value)); }
+            types::FeatureValue::Text(value) => { writer.u8(2); writer.string(value); }
+        }
+    }
+    writer.bytes
+}
+
+#[derive(Default)]
+struct BinWriter { bytes: Vec<u8> }
+impl BinWriter {
+    fn u8(&mut self, value: u8) { self.bytes.push(value); }
+    fn u32(&mut self, value: u32) { self.bytes.extend_from_slice(&value.to_le_bytes()); }
+    fn u64(&mut self, value: u64) { self.bytes.extend_from_slice(&value.to_le_bytes()); }
+    fn f32(&mut self, value: f32) { self.u32(value.to_bits()); }
+    fn f64(&mut self, value: f64) { self.u64(value.to_bits()); }
+    fn string(&mut self, value: &str) { self.u32(value.len() as u32); self.bytes.extend_from_slice(value.as_bytes()); }
+    fn sparse(&mut self, value: &substrate::SparseVector) {
+        self.u32(value.values.len() as u32);
+        for (key, weight) in &value.values { self.u64(*key); self.f32(*weight); }
+    }
+    fn string_f32_map(&mut self, value: &BTreeMap<String, f32>) {
+        self.u32(value.len() as u32);
+        for (key, item) in value { self.string(key); self.f32(*item); }
+    }
+}
+
+struct BinReader<'a> { bytes: &'a [u8], at: usize }
+impl<'a> BinReader<'a> {
+    fn new(bytes: &'a [u8]) -> Self { Self { bytes, at: 0 } }
+    fn take(&mut self, length: usize) -> io::Result<&'a [u8]> {
+        let end = self.at.checked_add(length).ok_or_else(invalid_data)?;
+        if end > self.bytes.len() { return Err(invalid_data()); }
+        let result = &self.bytes[self.at..end]; self.at = end; Ok(result)
+    }
+    fn u8(&mut self) -> io::Result<u8> { Ok(self.take(1)?[0]) }
+    fn u32(&mut self) -> io::Result<u32> { Ok(u32::from_le_bytes(self.take(4)?.try_into().map_err(|_| invalid_data())?)) }
+    fn u64(&mut self) -> io::Result<u64> { Ok(u64::from_le_bytes(self.take(8)?.try_into().map_err(|_| invalid_data())?)) }
+    fn f32(&mut self) -> io::Result<f32> { Ok(f32::from_bits(self.u32()?)) }
+    fn f64(&mut self) -> io::Result<f64> { Ok(f64::from_bits(self.u64()?)) }
+    fn count(&mut self) -> io::Result<usize> {
+        let count = self.u32()? as usize;
+        if count > MAX_DECODE_ITEMS { Err(invalid_data()) } else { Ok(count) }
+    }
+    fn string(&mut self) -> io::Result<String> {
+        let length = self.count()?;
+        let bytes = self.take(length)?;
+        String::from_utf8(bytes.to_vec()).map_err(|_| invalid_data())
+    }
+    fn sparse(&mut self) -> io::Result<substrate::SparseVector> {
+        let mut value = substrate::SparseVector::default();
+        for _ in 0..self.count()? { let key = self.u64()?; let weight = self.f32()?; if weight.is_finite() { value.values.insert(key, weight); } }
+        Ok(value)
+    }
+    fn string_f32_map(&mut self) -> io::Result<BTreeMap<String, f32>> {
+        let mut value = BTreeMap::new();
+        for _ in 0..self.count()? { let key = self.string()?; let item = self.f32()?; if item.is_finite() { value.insert(key, item); } }
+        Ok(value)
+    }
+    fn finished(&self) -> bool { self.at == self.bytes.len() }
+}
+
+fn invalid_data() -> io::Error { io::Error::new(io::ErrorKind::InvalidData, "invalid 411 brain data") }
+fn checksum(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf29ce484222325_u64;
+    for byte in bytes { hash ^= *byte as u64; hash = hash.wrapping_mul(0x100000001b3); }
+    hash
+}
+
+fn encode_state(state: &CognitiveState) -> Vec<u8> {
+    let mut writer = BinWriter::default();
+    writer.bytes.extend_from_slice(STATE_MAGIC);
+    writer.u32(STATE_VERSION);
+    writer.u64(state.generation);
+    writer.u64(state.tick);
+    writer.u64(state.experiences);
+    writer.f64(state.meta.log_rate);
+    writer.u8(u8::from(state.meta.error_average.is_some()));
+    writer.f64(state.meta.error_average.unwrap_or(0.0));
+    writer.u64(state.meta.improvements);
+    writer.u64(state.meta.regressions);
+    writer.u64(state.structural.growth_events);
+    writer.u64(state.structural.last_growth_tick);
+    writer.u8(u8::from(state.last_prediction_error.is_some()));
+    writer.f32(state.last_prediction_error.unwrap_or(0.0));
+
+    writer.string_f32_map(&state.drives.values);
+    writer.u64(state.concepts.next_id);
+    writer.u32(state.concepts.nodes.len() as u32);
+    for node in state.concepts.nodes.values() {
+        writer.u64(node.id); writer.string(&node.label);
+        writer.u8(match node.kind { substrate::NodeKind::Percept => 0, substrate::NodeKind::Word => 1, substrate::NodeKind::Meta => 2 });
+        writer.sparse(&node.prototype); writer.u64(node.observations); writer.f32(node.activation); writer.u64(node.last_seen);
+    }
+    writer.u32(state.concepts.edges.len() as u32);
+    for ((a, b), strength) in &state.concepts.edges { writer.u64(*a); writer.u64(*b); writer.f32(*strength); }
+    writer.u32(state.language.lexicon.len() as u32);
+    for (word, id) in &state.language.lexicon { writer.string(word); writer.u64(*id); }
+    writer.u32(state.language.frequencies.len() as u32);
+    for (word, count) in &state.language.frequencies { writer.string(word); writer.u64(*count); }
+    writer.u32(state.q_values.len() as u32);
+    for ((concept, action), value) in &state.q_values { writer.u64(*concept); writer.string(action); writer.f32(*value); }
+    writer.u32(state.action_counts.len() as u32);
+    for (action, count) in &state.action_counts { writer.string(action); writer.u64(*count); }
+    writer.u32(state.transitions.len() as u32);
+    for (action, model) in &state.transitions { writer.string(action); writer.sparse(&model.mean_delta); writer.u64(model.samples); writer.f32(model.error_average); }
+
+    let mut bytes = writer.bytes;
+    let sum = checksum(&bytes);
+    bytes.extend_from_slice(&sum.to_le_bytes());
+    bytes
+}
+
+fn decode_state(bytes: &[u8]) -> io::Result<CognitiveState> {
+    if bytes.len() < STATE_MAGIC.len() + 4 + 8 { return Err(invalid_data()); }
+    let payload_len = bytes.len() - 8;
+    let expected = u64::from_le_bytes(bytes[payload_len..].try_into().map_err(|_| invalid_data())?);
+    if checksum(&bytes[..payload_len]) != expected { return Err(invalid_data()); }
+    let mut reader = BinReader::new(&bytes[..payload_len]);
+    if reader.take(8)? != STATE_MAGIC || reader.u32()? != STATE_VERSION { return Err(invalid_data()); }
+    let mut state = CognitiveState::default();
+    state.generation = reader.u64()?;
+    state.tick = reader.u64()?;
+    state.experiences = reader.u64()?;
+    state.meta.log_rate = reader.f64()?;
+    let has_average = reader.u8()? != 0;
+    let average = reader.f64()?;
+    state.meta.error_average = if has_average && average.is_finite() { Some(average) } else { None };
+    state.meta.improvements = reader.u64()?;
+    state.meta.regressions = reader.u64()?;
+    state.structural.growth_events = reader.u64()?;
+    state.structural.last_growth_tick = reader.u64()?;
+    let has_error = reader.u8()? != 0;
+    let prediction_error = reader.f32()?;
+    state.last_prediction_error = if has_error && prediction_error.is_finite() { Some(prediction_error) } else { None };
+    state.drives.values = reader.string_f32_map()?;
+    state.concepts.next_id = reader.u64()?;
+    for _ in 0..reader.count()? {
+        let id = reader.u64()?; let label = reader.string()?;
+        let kind = match reader.u8()? { 0 => substrate::NodeKind::Percept, 1 => substrate::NodeKind::Word, 2 => substrate::NodeKind::Meta, _ => return Err(invalid_data()) };
+        let prototype = reader.sparse()?; let observations = reader.u64()?; let activation = reader.f32()?; let last_seen = reader.u64()?;
+        state.concepts.nodes.insert(id, substrate::Concept { id, label, kind, prototype, observations, activation, last_seen });
+    }
+    for _ in 0..reader.count()? {
+        let a = reader.u64()?; let b = reader.u64()?; let strength = reader.f32()?;
+        if a != b && strength.is_finite() { state.concepts.edges.insert(if a < b { (a, b) } else { (b, a) }, strength.clamp(0.0, 1.0)); }
+    }
+    for _ in 0..reader.count()? { let word = reader.string()?; let id = reader.u64()?; state.language.lexicon.insert(word, id); }
+    for _ in 0..reader.count()? { let word = reader.string()?; let count = reader.u64()?; state.language.frequencies.insert(word, count); }
+    for _ in 0..reader.count()? { let concept = reader.u64()?; let action = reader.string()?; let value = reader.f32()?; if value.is_finite() { state.q_values.insert((concept, action), value); } }
+    for _ in 0..reader.count()? { let action = reader.string()?; let count = reader.u64()?; state.action_counts.insert(action, count); }
+    for _ in 0..reader.count()? {
+        let action = reader.string()?; let mean_delta = reader.sparse()?; let samples = reader.u64()?; let error_average = reader.f32()?;
+        state.transitions.insert(action, world_model::TransitionModel { mean_delta, samples, error_average });
+    }
+    if !reader.finished() { return Err(invalid_data()); }
+    if !state.meta.log_rate.is_finite() { state.meta.log_rate = 0.05_f64.ln(); }
+    Ok(state)
+}
+
+fn load_best_state(root: &Path) -> io::Result<Option<CognitiveState>> {
+    let mut best: Option<CognitiveState> = None;
+    for name in ["state-a.bin", "state-b.bin"] {
+        let path = root.join("brainstem").join(name);
+        if !path.exists() { continue; }
+        let mut bytes = Vec::new();
+        match File::open(&path).and_then(|mut file| file.read_to_end(&mut bytes)) {
+            Ok(_) => if let Ok(candidate) = decode_state(&bytes) {
+                if best.as_ref().map(|current| candidate.generation > current.generation).unwrap_or(true) { best = Some(candidate); }
+            },
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(best)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(1);
+
+    fn temp_brain(label: &str) -> PathBuf {
+        let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("411-{label}-{}-{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        path
+    }
+
+    fn basic_mind(path: &Path) -> Mind {
+        let mut mind = Mind::open(path).unwrap();
+        mind.register_sense(types::SenseDescriptor::new("vision", types::Modality::Vision));
+        mind.register_sense(types::SenseDescriptor::new("hearing", types::Modality::Hearing));
+        mind
+    }
+
+    #[test]
+    fn anatomy_directories_are_created() {
+        let path = temp_brain("anatomy");
+        let mind = basic_mind(&path);
+        for region in ["brainstem", "thalamus", "hippocampus/episodes", "cortex/temporal", "basal-ganglia", "cerebellum"] {
+            assert!(path.join(region).is_dir(), "missing {region}");
+        }
+        drop(mind);
+        let _ = fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn similar_percepts_reuse_a_learned_concept() {
+        let path = temp_brain("concept");
+        let mut mind = basic_mind(&path);
+        let first = types::Observation::new(1, "vision").number("object.distance", 3.0).number("object.red", 1.0);
+        let second = types::Observation::new(2, "vision").number("object.distance", 3.01).number("object.red", 1.0);
+        mind.tick(&[first], 0.016).unwrap();
+        let after_first = mind.stats().concepts;
+        mind.tick(&[second], 0.016).unwrap();
+        assert_eq!(mind.stats().concepts, after_first);
+        let _ = fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn language_acquires_vocabulary_and_associations() {
+        let path = temp_brain("language");
+        let mut mind = basic_mind(&path);
+        let observation = types::Observation::new(1, "hearing").text("speech", "red bird sees blue sky");
+        mind.tick(&[observation], 0.016).unwrap();
+        assert_eq!(mind.stats().known_words, 5);
+        assert!(!mind.related_words("red", 8).is_empty());
+        let _ = fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn action_catalogue_is_ranked_by_drive_relevance() {
+        let path = temp_brain("actions");
+        let mut mind = basic_mind(&path);
+        mind.register_action(types::ActionAffordance::new("idle", "Do nothing"));
+        mind.register_action(types::ActionAffordance::new("eat", "Eat available food").satisfies("hunger", 1.0));
+        let observation = types::Observation::new(1, "proprioception").number("drive.hunger", 0.95);
+        mind.register_sense(types::SenseDescriptor::new("proprioception", types::Modality::Proprioception));
+        let output = mind.tick(&[observation], 0.016).unwrap();
+        assert_eq!(output.intents.first().unwrap().action_id, "eat");
+        let _ = fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn meta_learning_rate_can_grow_past_its_initial_value() {
+        let mut meta = learning::MetaLearner::default();
+        let initial = meta.learning_rate();
+        meta.observe_error(1.0);
+        for index in 1..300 { meta.observe_error(1.0 / (index as f64 + 1.0)); }
+        assert!(meta.learning_rate() > initial * 10.0);
+        assert!(meta.plastic_step(1.0e30).is_finite());
+    }
+
+    #[test]
+    fn experiences_and_learned_state_survive_reopen() {
+        let path = temp_brain("persistence");
+        {
+            let mut mind = basic_mind(&path);
+            mind.tick(&[types::Observation::new(1, "vision").text("visual-label", "oak tree")], 0.016).unwrap();
+            assert_eq!(mind.stats().known_words, 2);
+        }
+        {
+            let mut mind = basic_mind(&path);
+            assert_eq!(mind.stats().known_words, 2);
+            assert_eq!(mind.stats().ticks, 1);
+            assert!(path.join("hippocampus/episodes/experience.journal").metadata().unwrap().len() > 0);
+            mind.tick(&[types::Observation::new(2, "vision").text("visual-label", "oak tree")], 0.016).unwrap();
+            assert_eq!(mind.stats().known_words, 2);
+        }
+        let _ = fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn corrupted_snapshot_falls_back_to_previous_slot() {
+        let path = temp_brain("recovery");
+        {
+            let mut mind = basic_mind(&path);
+            mind.tick(&[types::Observation::new(1, "vision").number("x", 1.0)], 0.016).unwrap();
+            mind.tick(&[types::Observation::new(2, "vision").number("x", 1.1)], 0.016).unwrap();
+        }
+        let newest = path.join("brainstem/state-a.bin");
+        if newest.exists() { fs::write(newest, b"corrupt").unwrap(); }
+        let mind = basic_mind(&path);
+        assert!(mind.stats().ticks >= 1);
+        let _ = fs::remove_dir_all(path);
+    }
+}
