@@ -1,0 +1,24 @@
+name: standalone-rust
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compile-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Install stable Rust compiler
+        run: rustup toolchain install stable --profile minimal
+      - name: Compile standalone executable
+        run: rustup run stable rustc --edition=2021 -O 411.rs -o /tmp/411
+      - name: Compile and run embedded tests
+        run: |
+          rustup run stable rustc --edition=2021 --test 411.rs -o /tmp/411-tests
+          /tmp/411-tests
