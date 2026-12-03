@@ -760,7 +760,12 @@ pub mod semantic {
         entity_ids: BTreeMap<String, EntityId>,
         entities: BTreeMap<EntityId, EntityNode>,
         attributes: BTreeMap<(EntityId, String, ValueKey), AttributeFact>,
+        attributes_by_subject: BTreeMap<EntityId, Vec<(String, ValueKey)>>,
+        attributes_by_name: BTreeMap<String, Vec<(EntityId, ValueKey)>>,
         relations: BTreeMap<(EntityId, String, EntityId), RelationFact>,
+        relations_by_subject: BTreeMap<EntityId, Vec<(String, EntityId)>>,
+        relations_by_object: BTreeMap<EntityId, Vec<(EntityId, String)>>,
+        relations_by_predicate: BTreeMap<String, Vec<(EntityId, EntityId)>>,
     }
 
     impl SemanticMemory {
@@ -815,6 +820,11 @@ pub mod semantic {
                             continue;
                         };
                         let key = (subject, feature.name.clone(), object);
+                        if !self.relations.contains_key(&key) {
+                            self.relations_by_subject.entry(subject).or_default().push((feature.name.clone(), object));
+                            self.relations_by_object.entry(object).or_default().push((subject, feature.name.clone()));
+                            self.relations_by_predicate.entry(feature.name.clone()).or_default().push((subject, object));
+                        }
                         let fact = self.relations.entry(key).or_insert_with(|| RelationFact {
                             subject, subject_key: subject_key.clone(), predicate: feature.name.clone(),
                             object, object_key: target_key.clone(),
@@ -829,7 +839,11 @@ pub mod semantic {
                     }
                     value => {
                         let Some(value_key) = ValueKey::from_value(value) else { continue; };
-                        let key = (subject, feature.name.clone(), value_key);
+                        let key = (subject, feature.name.clone(), value_key.clone());
+                        if !self.attributes.contains_key(&key) {
+                            self.attributes_by_subject.entry(subject).or_default().push((feature.name.clone(), value_key.clone()));
+                            self.attributes_by_name.entry(feature.name.clone()).or_default().push((subject, value_key));
+                        }
                         let fact = self.attributes.entry(key).or_insert_with(|| AttributeFact {
                             subject, subject_key: subject_key.clone(), name: feature.name.clone(),
                             value: value.clone(),
@@ -853,22 +867,38 @@ pub mod semantic {
 
         pub fn attributes_of(&self, key: &str) -> Vec<AttributeFact> {
             let Some(id) = self.entity_ids.get(key) else { return Vec::new(); };
-            self.attributes.iter()
-                .filter_map(|((subject, _, _), fact)| if subject == id { Some(fact.clone()) } else { None })
+            self.attributes_by_subject.get(id).into_iter().flatten()
+                .filter_map(|(name, value)| self.attributes.get(&(*id, name.clone(), value.clone())).cloned())
+                .collect()
+        }
+
+        pub fn entities_with_attribute(&self, name: &str, value: &types::FeatureValue) -> Vec<EntitySummary> {
+            let Some(value_key) = ValueKey::from_value(value) else { return Vec::new(); };
+            self.attributes_by_name.get(name).into_iter().flatten()
+                .filter_map(|(id, indexed_value)| {
+                    if *indexed_value != value_key { return None; }
+                    self.entities.get(id).map(|node| node.summary.clone())
+                })
                 .collect()
         }
 
         pub fn relations_from(&self, key: &str) -> Vec<RelationFact> {
             let Some(id) = self.entity_ids.get(key) else { return Vec::new(); };
-            self.relations.iter()
-                .filter_map(|((subject, _, _), fact)| if subject == id { Some(fact.clone()) } else { None })
+            self.relations_by_subject.get(id).into_iter().flatten()
+                .filter_map(|(predicate, object)| self.relations.get(&(*id, predicate.clone(), *object)).cloned())
                 .collect()
         }
 
         pub fn relations_to(&self, key: &str) -> Vec<RelationFact> {
             let Some(id) = self.entity_ids.get(key) else { return Vec::new(); };
-            self.relations.iter()
-                .filter_map(|((_, _, object), fact)| if object == id { Some(fact.clone()) } else { None })
+            self.relations_by_object.get(id).into_iter().flatten()
+                .filter_map(|(subject, predicate)| self.relations.get(&(*subject, predicate.clone(), *id)).cloned())
+                .collect()
+        }
+
+        pub fn relations_with_predicate(&self, predicate: &str) -> Vec<RelationFact> {
+            self.relations_by_predicate.get(predicate).into_iter().flatten()
+                .filter_map(|(subject, object)| self.relations.get(&(*subject, predicate.to_string(), *object)).cloned())
                 .collect()
         }
 
@@ -1184,6 +1214,14 @@ impl Mind {
 
     pub fn attributes_of(&self, key: &str) -> Vec<semantic::AttributeFact> {
         self.semantic.attributes_of(key)
+    }
+
+    pub fn entities_with_attribute(&self, name: &str, value: &types::FeatureValue) -> Vec<semantic::EntitySummary> {
+        self.semantic.entities_with_attribute(name, value)
+    }
+
+    pub fn relations_with_predicate(&self, predicate: &str) -> Vec<semantic::RelationFact> {
+        self.semantic.relations_with_predicate(predicate)
     }
 
     pub fn relations_from(&self, key: &str) -> Vec<semantic::RelationFact> {
@@ -1852,6 +1890,46 @@ mod tests {
         assert_eq!(mind.recall_event(1).unwrap().unwrap().observation.features[2].value,
             types::FeatureValue::EntityRef("object:oak".into()));
         assert!(mind.recall_event(99).unwrap().is_none());
+        let _ = fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn semantic_secondary_indexes_query_attributes_and_relation_predicates() {
+        let path = temp_brain("semantic-secondary-indexes");
+        {
+            let mut mind = basic_mind(&path);
+            mind.tick(&[
+                types::Observation::new(1, "vision")
+                    .for_subject("agent:alice")
+                    .number("health", 10.0)
+                    .entity_ref("near", "object:oak"),
+            ], 0.016).unwrap();
+            mind.tick(&[
+                types::Observation::new(2, "vision")
+                    .for_subject("agent:bob")
+                    .number("health", 10.0),
+            ], 0.016).unwrap();
+            mind.tick(&[
+                types::Observation::new(3, "vision")
+                    .for_subject("agent:alice")
+                    .number("health", 7.0)
+                    .entity_ref("near", "object:pond"),
+            ], 0.016).unwrap();
+
+            assert_eq!(mind.entities_with_attribute("health", &types::FeatureValue::Number(10.0))
+                .iter().map(|entity| entity.key.as_str()).collect::<Vec<_>>(),
+                vec!["agent:alice", "agent:bob"]);
+            assert_eq!(mind.entities_with_attribute("health", &types::FeatureValue::Number(7.0))
+                .iter().map(|entity| entity.key.as_str()).collect::<Vec<_>>(),
+                vec!["agent:alice"]);
+            assert_eq!(mind.relations_with_predicate("near").len(), 2);
+            assert_eq!(mind.relations_from("agent:alice").len(), 2);
+            assert_eq!(mind.relations_to("object:oak").len(), 1);
+        }
+
+        let mind = basic_mind(&path);
+        assert_eq!(mind.entities_with_attribute("health", &types::FeatureValue::Number(10.0)).len(), 2);
+        assert_eq!(mind.relations_with_predicate("near").len(), 2);
         let _ = fs::remove_dir_all(path);
     }
 
