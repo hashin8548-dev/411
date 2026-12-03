@@ -93,7 +93,7 @@ pub mod types {
     }
 
     #[derive(Clone, Debug, PartialEq)]
-    pub struct ActionIntent { pub action_id: String, pub score: f32, pub predicted_novelty: f32, pub learned_value: f32 }
+    pub struct ActionIntent { pub action_id: String, pub score: f32, pub predicted_novelty: f32, pub learned_value: f32, pub neural_value: f32 }
 
     #[derive(Clone, Debug, PartialEq)]
     pub struct MindOutput {
@@ -115,6 +115,9 @@ pub mod types {
         pub prediction_error: Option<f32>,
         pub adaptive_learning_rate: f64,
         pub structural_growth_events: u64,
+        pub neural_units: usize,
+        pub neural_parameters: usize,
+        pub neural_growth_events: u64,
     }
 
     pub(crate) fn finite_or_zero(value: f32) -> f32 { if value.is_finite() { value } else { 0.0 } }
@@ -480,6 +483,154 @@ pub mod memory {
     }
 }
 
+pub mod neural {
+    use super::*;
+
+    #[derive(Clone, Debug)]
+    pub(crate) struct Neuron { pub weights: Vec<f32>, pub bias: f32 }
+
+    /// A compact trainable neural predictor with an expandable input space and
+    /// hidden population. It is one learned faculty, not the entire mind.
+    #[derive(Clone, Debug)]
+    pub struct AdaptiveNetwork {
+        pub(crate) input_keys: Vec<u64>,
+        pub(crate) input_index: BTreeMap<u64, usize>,
+        pub(crate) hidden: Vec<Neuron>,
+        pub(crate) output_weights: Vec<f32>,
+        pub(crate) output_bias: f32,
+        pub(crate) samples: u64,
+        pub(crate) error_average: f32,
+        pub(crate) best_error: f32,
+        pub(crate) plateau: u32,
+        pub(crate) growth_events: u64,
+    }
+
+    impl Default for AdaptiveNetwork {
+        fn default() -> Self {
+            let hidden_count = 8;
+            Self {
+                input_keys: Vec::new(),
+                input_index: BTreeMap::new(),
+                hidden: (0..hidden_count).map(|_| Neuron { weights: Vec::new(), bias: 0.0 }).collect(),
+                output_weights: (0..hidden_count).map(|i| if i % 2 == 0 { 0.025 } else { -0.025 }).collect(),
+                output_bias: 0.0,
+                samples: 0,
+                error_average: 0.0,
+                best_error: f32::MAX,
+                plateau: 0,
+                growth_events: 0,
+            }
+        }
+    }
+
+    impl AdaptiveNetwork {
+        fn initial_weight(key: u64, unit: usize, dimension: usize) -> f32 {
+            let mixed = key.rotate_left((unit % 63) as u32)
+                ^ (unit as u64).wrapping_mul(0x9e3779b97f4a7c15)
+                ^ (dimension as u64).wrapping_mul(0xbf58476d1ce4e5b9);
+            let centered = (mixed % 2001) as f32 / 1000.0 - 1.0;
+            centered / ((dimension as f32 + 1.0).sqrt())
+        }
+
+        pub(crate) fn ensure_input(&mut self, input: &substrate::SparseVector) {
+            for key in input.values.keys().copied() {
+                if self.input_index.contains_key(&key) { continue; }
+                let dimension = self.input_keys.len();
+                self.input_index.insert(key, dimension);
+                self.input_keys.push(key);
+                for (unit_id, neuron) in self.hidden.iter_mut().enumerate() {
+                    neuron.weights.push(Self::initial_weight(key, unit_id, dimension));
+                }
+            }
+        }
+
+        fn dense_input(&self, input: &substrate::SparseVector) -> Vec<f32> {
+            let mut dense = vec![0.0; self.input_keys.len()];
+            for (key, value) in &input.values {
+                if let Some(index) = self.input_index.get(key) { dense[*index] = *value; }
+            }
+            dense
+        }
+
+        fn forward_dense(&self, dense: &[f32]) -> (Vec<f32>, f32) {
+            let activations: Vec<f32> = self.hidden.iter().map(|neuron| {
+                let sum = neuron.bias + neuron.weights.iter().zip(dense).map(|(w, x)| w * x).sum::<f32>();
+                sum.tanh()
+            }).collect();
+            let output = (self.output_bias + self.output_weights.iter().zip(&activations)
+                .map(|(weight, activation)| weight * activation).sum::<f32>()).tanh();
+            (activations, output)
+        }
+
+        pub fn predict(&self, input: &substrate::SparseVector) -> f32 {
+            let dense = self.dense_input(input);
+            self.forward_dense(&dense).1
+        }
+
+        /// One online back-propagation update. Persistent learning rules and
+        /// the input representation can evolve without a fixed input ceiling.
+        pub fn train(&mut self, input: &substrate::SparseVector, target: f32, meta: &learning::MetaLearner) -> f32 {
+            self.ensure_input(input);
+            let dense = self.dense_input(input);
+            let (activations, prediction) = self.forward_dense(&dense);
+            let target = if target.is_finite() { target.clamp(-1.0, 1.0) } else { 0.0 };
+            let error = target - prediction;
+            let output_delta = error * (1.0 - prediction * prediction);
+            let previous_output_weights = self.output_weights.clone();
+
+            for unit_id in 0..self.hidden.len() {
+                let activation = activations[unit_id];
+                let hidden_delta = output_delta * previous_output_weights[unit_id] * (1.0 - activation * activation);
+                for (weight, value) in self.hidden[unit_id].weights.iter_mut().zip(&dense) {
+                    let gradient = hidden_delta * *value;
+                    *weight += meta.plastic_step(gradient as f64) as f32;
+                }
+                self.hidden[unit_id].bias += meta.plastic_step(hidden_delta as f64) as f32;
+                self.output_weights[unit_id] += meta.plastic_step((output_delta * activation) as f64) as f32;
+            }
+            self.output_bias += meta.plastic_step(output_delta as f64) as f32;
+
+            let absolute_error = error.abs();
+            self.samples = self.samples.saturating_add(1);
+            self.error_average = if self.samples == 1 { absolute_error } else {
+                self.error_average * 0.9 + absolute_error * 0.1
+            };
+            if absolute_error + 1.0e-4 < self.best_error {
+                self.best_error = absolute_error;
+                self.plateau = 0;
+            } else {
+                self.plateau = self.plateau.saturating_add(1);
+            }
+            if self.samples >= 32 && self.plateau >= 32 {
+                self.grow_hidden();
+                self.plateau = 0;
+                self.best_error = absolute_error;
+            }
+            absolute_error
+        }
+
+        /// Structural plasticity: add a unit when persistent error plateaus.
+        /// There is deliberately no configured maximum hidden-unit count.
+        fn grow_hidden(&mut self) {
+            let unit_id = self.hidden.len();
+            let weights = self.input_keys.iter().enumerate()
+                .map(|(dimension, key)| Self::initial_weight(*key, unit_id, dimension))
+                .collect();
+            self.hidden.push(Neuron { weights, bias: 0.0 });
+            self.output_weights.push(if unit_id % 2 == 0 { 0.01 } else { -0.01 });
+            self.growth_events = self.growth_events.saturating_add(1);
+        }
+
+        pub fn input_dimensions(&self) -> usize { self.input_keys.len() }
+        pub fn hidden_units(&self) -> usize { self.hidden.len() }
+        pub fn parameter_count(&self) -> usize {
+            self.hidden.iter().map(|unit| unit.weights.len() + 1).sum::<usize>()
+                + self.output_weights.len() + 1
+        }
+        pub fn growth_events(&self) -> u64 { self.growth_events }
+    }
+}
+
 pub mod world_model {
     use super::*;
 
@@ -508,6 +659,7 @@ pub mod world_model {
         pub before: substrate::SparseVector,
         pub predicted_delta: substrate::SparseVector,
         pub drives_before: BTreeMap<String, f32>,
+        pub neural_input: substrate::SparseVector,
     }
 }
 
@@ -520,6 +672,7 @@ struct CognitiveState {
     language: memory::LanguageMemory,
     drives: memory::DriveSystem,
     meta: learning::MetaLearner,
+    neural: neural::AdaptiveNetwork,
     structural: learning::StructuralPlasticity,
     q_values: BTreeMap<(u64, String), f32>,
     action_counts: BTreeMap<String, u64>,
@@ -606,6 +759,8 @@ impl Mind {
             prediction_error = Some(error);
 
             let reward = memory::DriveSystem::reward_change(&pending.drives_before, &self.state.drives);
+            let neural_error = self.state.neural.train(&pending.neural_input, reward.clamp(-1.0, 1.0), &self.state.meta);
+            self.state.meta.observe_error(neural_error as f64);
             let key = (pending.state_concept, pending.action_id.clone());
             let current = self.state.q_values.get(&key).copied().unwrap_or(0.0) as f64;
             let step = self.state.meta.plastic_step(reward as f64 - current);
@@ -627,13 +782,17 @@ impl Mind {
         self.state.experiences = self.state.experiences.saturating_add(journal_events.len() as u64);
         for payload in journal_events { append_event(&self.directory, &payload)?; }
 
-        let intents = self.rank_actions(focus);
+        let intents = self.rank_actions(focus, &combined);
         if let (Some(first), Some(state_concept)) = (intents.first(), focus) {
             let model = self.state.transitions.get(&first.action_id).cloned().unwrap_or_default();
             let drives_before = self.state.drives.values.clone();
+            let mut neural_input = combined.clone();
+            neural_input.add(substrate::feature_key(&format!("body-action:{}", first.action_id)), 1.0);
+            neural_input.normalize();
+            self.state.neural.ensure_input(&neural_input);
             self.pending = Some(world_model::PendingExperience {
                 action_id: first.action_id.clone(), state_concept, before: combined,
-                predicted_delta: model.predict(), drives_before,
+                predicted_delta: model.predict(), drives_before, neural_input,
             });
             *self.state.action_counts.entry(first.action_id.clone()).or_insert(0) += 1;
         }
@@ -646,7 +805,7 @@ impl Mind {
     /// Cancel the pending prediction if the host did not execute the first intent.
     pub fn cancel_pending_action(&mut self) { self.pending = None; }
 
-    fn rank_actions(&self, focus: Option<u64>) -> Vec<types::ActionIntent> {
+    fn rank_actions(&mut self, focus: Option<u64>, state: &substrate::SparseVector) -> Vec<types::ActionIntent> {
         let mut intents = Vec::with_capacity(self.body.len());
         for action in self.body.values() {
             let state_id = focus.unwrap_or(0);
@@ -654,8 +813,14 @@ impl Mind {
             let novelty = 1.0 / (1.0 + self.state.action_counts.get(&action.id).copied().unwrap_or(0) as f32);
             let drive_value = action.drive_effects.iter().map(|(drive, effect)| self.state.drives.get(drive) * *effect).sum::<f32>();
             let curiosity = self.state.drives.get("curiosity");
-            let score = learned + drive_value + curiosity * novelty - action.effort.max(0.0) * 0.05 - action.risk.max(0.0) * 0.2;
-            intents.push(types::ActionIntent { action_id: action.id.clone(), score, predicted_novelty: novelty, learned_value: learned });
+            let mut neural_input = state.clone();
+            neural_input.add(substrate::feature_key(&format!("body-action:{}", action.id)), 1.0);
+            neural_input.normalize();
+            self.state.neural.ensure_input(&neural_input);
+            let neural_value = self.state.neural.predict(&neural_input);
+            let score = learned + neural_value + drive_value + curiosity * novelty
+                - action.effort.max(0.0) * 0.05 - action.risk.max(0.0) * 0.2;
+            intents.push(types::ActionIntent { action_id: action.id.clone(), score, predicted_novelty: novelty, learned_value: learned, neural_value });
         }
         intents.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.action_id.cmp(&b.action_id)));
         intents
@@ -687,6 +852,9 @@ impl Mind {
             prediction_error: self.state.last_prediction_error,
             adaptive_learning_rate: self.state.meta.learning_rate(),
             structural_growth_events: self.state.structural.growth_events,
+            neural_units: self.state.neural.hidden_units(),
+            neural_parameters: self.state.neural.parameter_count(),
+            neural_growth_events: self.state.neural.growth_events(),
         }
     }
 
@@ -836,6 +1004,22 @@ fn encode_state(state: &CognitiveState) -> Vec<u8> {
     for (action, count) in &state.action_counts { writer.string(action); writer.u64(*count); }
     writer.u32(state.transitions.len() as u32);
     for (action, model) in &state.transitions { writer.string(action); writer.sparse(&model.mean_delta); writer.u64(model.samples); writer.f32(model.error_average); }
+    writer.u64(state.neural.samples);
+    writer.f32(state.neural.error_average);
+    writer.f32(state.neural.best_error);
+    writer.u32(state.neural.plateau);
+    writer.u64(state.neural.growth_events);
+    writer.u32(state.neural.input_keys.len() as u32);
+    for key in &state.neural.input_keys { writer.u64(*key); }
+    writer.u32(state.neural.hidden.len() as u32);
+    for neuron in &state.neural.hidden {
+        writer.f32(neuron.bias);
+        writer.u32(neuron.weights.len() as u32);
+        for weight in &neuron.weights { writer.f32(*weight); }
+    }
+    writer.u32(state.neural.output_weights.len() as u32);
+    for weight in &state.neural.output_weights { writer.f32(*weight); }
+    writer.f32(state.neural.output_bias);
 
     let mut bytes = writer.bytes;
     let sum = checksum(&bytes);
@@ -849,7 +1033,9 @@ fn decode_state(bytes: &[u8]) -> io::Result<CognitiveState> {
     let expected = u64::from_le_bytes(bytes[payload_len..].try_into().map_err(|_| invalid_data())?);
     if checksum(&bytes[..payload_len]) != expected { return Err(invalid_data()); }
     let mut reader = BinReader::new(&bytes[..payload_len]);
-    if reader.take(8)? != STATE_MAGIC || reader.u32()? != STATE_VERSION { return Err(invalid_data()); }
+    if reader.take(8)? != STATE_MAGIC { return Err(invalid_data()); }
+    let format_version = reader.u32()?;
+    if !(1..=STATE_VERSION).contains(&format_version) { return Err(invalid_data()); }
     let mut state = CognitiveState::default();
     state.generation = reader.u64()?;
     state.tick = reader.u64()?;
@@ -884,6 +1070,33 @@ fn decode_state(bytes: &[u8]) -> io::Result<CognitiveState> {
     for _ in 0..reader.count()? {
         let action = reader.string()?; let mean_delta = reader.sparse()?; let samples = reader.u64()?; let error_average = reader.f32()?;
         state.transitions.insert(action, world_model::TransitionModel { mean_delta, samples, error_average });
+    }
+    if format_version >= 2 {
+        state.neural.samples = reader.u64()?;
+        state.neural.error_average = reader.f32()?;
+        state.neural.best_error = reader.f32()?;
+        state.neural.plateau = reader.u32()?;
+        state.neural.growth_events = reader.u64()?;
+        state.neural.input_keys.clear();
+        state.neural.input_index.clear();
+        for _ in 0..reader.count()? {
+            let key = reader.u64()?;
+            let index = state.neural.input_keys.len();
+            state.neural.input_keys.push(key);
+            state.neural.input_index.insert(key, index);
+        }
+        state.neural.hidden.clear();
+        for _ in 0..reader.count()? {
+            let bias = reader.f32()?;
+            let mut weights = Vec::new();
+            for _ in 0..reader.count()? { weights.push(reader.f32()?); }
+            if weights.len() != state.neural.input_keys.len() { return Err(invalid_data()); }
+            state.neural.hidden.push(neural::Neuron { weights, bias });
+        }
+        state.neural.output_weights.clear();
+        for _ in 0..reader.count()? { state.neural.output_weights.push(reader.f32()?); }
+        state.neural.output_bias = reader.f32()?;
+        if state.neural.hidden.len() != state.neural.output_weights.len() { return Err(invalid_data()); }
     }
     if !reader.finished() { return Err(invalid_data()); }
     if !state.meta.log_rate.is_finite() { state.meta.log_rate = 0.05_f64.ln(); }
